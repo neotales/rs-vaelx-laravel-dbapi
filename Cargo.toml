@@ -1,0 +1,67 @@
+[package]
+name = "vaelx-laravel-dbapi"
+description = "neotales-dbapi pools, migrations, models, and zero-sqlx session/cache/queue drivers for Laravel Rust"
+version = "0.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["x0craft"]
+repository = "https://github.com/neotales/rs-vaelx-laravel-dbapi"
+readme = "README.md"
+keywords = ["laravel", "database", "sql", "migrations", "orm"]
+categories = ["database", "web-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+laravel-rust = { version = "=0.2.0", default-features = false }
+neotales-dbapi = { version = "0.0.0-alpha.3", features = ["macros", "time", "uuid"] }
+neotales-dbapi-sqlite = { version = "0.0.0-alpha.3", optional = true }
+neotales-dbapi-postgres = { version = "0.0.0-alpha.3", optional = true }
+neotales-dbapi-mysql = { version = "0.0.0-alpha.3", optional = true }
+neotales-dbapi-mariadb = { version = "0.0.0-alpha.3", optional = true }
+neotales-dbapi-mssql = { version = "0.0.0-alpha.3", optional = true }
+neotales-dbapi-libsql = { version = "0.0.0-alpha.3", optional = true }
+neotales-dbapi-d1 = { version = "0.0.0-alpha.3", optional = true }
+neotales-migration = "0.0.0-alpha.3"
+neotales-migration-sqlite = { version = "0.0.0-alpha.3", optional = true }
+neotales-migration-postgres = { version = "0.0.0-alpha.3", optional = true }
+neotales-migration-mysql = { version = "0.0.0-alpha.3", optional = true }
+neotales-migration-mariadb = { version = "0.0.0-alpha.3", optional = true }
+neotales-migration-mssql = { version = "0.0.0-alpha.3", optional = true }
+neotales-migration-libsql = { version = "0.0.0-alpha.3", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+time = "0.3"
+tokio = { version = "1.47", features = ["rt", "sync", "time"] }
+url = "2.5.9"
+
+[features]
+default = ["sqlite"]
+sqlite = ["dep:neotales-dbapi-sqlite", "dep:neotales-migration-sqlite"]
+postgres = ["dep:neotales-dbapi-postgres", "dep:neotales-migration-postgres"]
+mysql = ["dep:neotales-dbapi-mysql", "dep:neotales-migration-mysql"]
+mariadb = ["dep:neotales-dbapi-mariadb", "dep:neotales-migration-mariadb"]
+mssql = ["dep:neotales-dbapi-mssql", "dep:neotales-migration-mssql"]
+libsql = ["dep:neotales-dbapi-libsql", "dep:neotales-migration-libsql"]
+d1 = ["dep:neotales-dbapi-d1"]
+
+[dev-dependencies]
+base64 = "0.22"
+tempfile = "3.24"
+tokio = { version = "1.47", features = ["macros", "rt-multi-thread"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
