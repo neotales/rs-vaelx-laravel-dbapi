@@ -25,7 +25,13 @@ all-features = true
 version = 2
 yanked = "deny"
 unmaintained = "transitive"
-ignore = []
+ignore = [
+  # rustls-pemfile 2.2.0 is pulled transitively by neotales-dbapi-tls 0.0.0-alpha.3
+  # (behind postgres, mysql, and mariadb features); no upgrade is available until
+  # neotales-dbapi-tls switches to rustls-pki-types::pem::PemObject. Delete when
+  # neotales-dbapi-tls removes the rustls-pemfile dependency.
+  { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 is a transitive dependency of neotales-dbapi-tls 0.0.0-alpha.3 (postgres/mysql/mariadb features); delete when neotales-dbapi-tls migrates to rustls-pki-types" },
+]
 
 [licenses]
 allow = [

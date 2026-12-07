@@ -71,10 +71,7 @@ jobs:
       - name: Install cargo-audit 0.22.2
         run: cargo install cargo-audit --version 0.22.2 --locked
 
-      # `cargo audit` reads no config file. An advisory ignore lives in
-      # deny.toml with its reason and delete condition, and has to be repeated
-      # here as `--ignore RUSTSEC-XXXX-YYYY` for a crate that has one. This
-      # template has none, so the command takes no flag. Do not add one to make
-      # a red build green.
+      # `cargo audit` reads no config file. The reason and delete condition live
+      # in `deny.toml`; keep this `--ignore` list synchronized with `deny.toml`.
       - name: Check the lockfile against the advisory database
-        run: cargo audit
+        run: cargo audit --ignore RUSTSEC-2025-0134
