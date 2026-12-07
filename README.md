@@ -6,7 +6,7 @@
 
 By [x0craft](https://github.com/x0craft).
 
-<!-- badges: crates.io, docs.rs, CI. Add once the first version is on crates.io. -->
+[![crates.io](https://img.shields.io/crates/v/vaelx-laravel-dbapi.svg)](https://crates.io/crates/vaelx-laravel-dbapi) [![docs.rs](https://docs.rs/vaelx-laravel-dbapi/badge.svg)](https://docs.rs/vaelx-laravel-dbapi) [![CI](https://github.com/neotales/rs-vaelx-laravel-dbapi/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-vaelx-laravel-dbapi/actions/workflows/ci.yml)
 
 ## Install
 
