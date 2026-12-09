@@ -1,7 +1,7 @@
 [package]
 name = "vaelx-laravel-dbapi"
 description = "neotales-dbapi pools, migrations, models, and zero-sqlx session/cache/queue drivers for Laravel Rust"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -16,21 +16,21 @@ all-features = true
 
 [dependencies]
 laravel-rust = { version = "=0.2.0", default-features = false }
-neotales-dbapi = { version = "0.0.0-alpha.3", features = ["macros", "time", "uuid"] }
-neotales-dbapi-sqlite = { version = "0.0.0-alpha.3", optional = true }
-neotales-dbapi-postgres = { version = "0.0.0-alpha.3", optional = true }
-neotales-dbapi-mysql = { version = "0.0.0-alpha.3", optional = true }
-neotales-dbapi-mariadb = { version = "0.0.0-alpha.3", optional = true }
-neotales-dbapi-mssql = { version = "0.0.0-alpha.3", optional = true }
-neotales-dbapi-libsql = { version = "0.0.0-alpha.3", optional = true }
-neotales-dbapi-d1 = { version = "0.0.0-alpha.3", optional = true }
-neotales-migration = "0.0.0-alpha.3"
-neotales-migration-sqlite = { version = "0.0.0-alpha.3", optional = true }
-neotales-migration-postgres = { version = "0.0.0-alpha.3", optional = true }
-neotales-migration-mysql = { version = "0.0.0-alpha.3", optional = true }
-neotales-migration-mariadb = { version = "0.0.0-alpha.3", optional = true }
-neotales-migration-mssql = { version = "0.0.0-alpha.3", optional = true }
-neotales-migration-libsql = { version = "0.0.0-alpha.3", optional = true }
+neotales-dbapi = { version = "0.0.0-alpha.4", features = ["macros", "time", "uuid"] }
+neotales-dbapi-sqlite = { version = "0.0.0-alpha.4", optional = true }
+neotales-dbapi-postgres = { version = "0.0.0-alpha.4", optional = true }
+neotales-dbapi-mysql = { version = "0.0.0-alpha.4", optional = true }
+neotales-dbapi-mariadb = { version = "0.0.0-alpha.4", optional = true }
+neotales-dbapi-mssql = { version = "0.0.0-alpha.4", optional = true }
+neotales-dbapi-libsql = { version = "0.0.0-alpha.4", optional = true }
+neotales-dbapi-d1 = { version = "0.0.0-alpha.4", optional = true }
+neotales-migration = "0.0.0-alpha.4"
+neotales-migration-sqlite = { version = "0.0.0-alpha.4", optional = true }
+neotales-migration-postgres = { version = "0.0.0-alpha.4", optional = true }
+neotales-migration-mysql = { version = "0.0.0-alpha.4", optional = true }
+neotales-migration-mariadb = { version = "0.0.0-alpha.4", optional = true }
+neotales-migration-mssql = { version = "0.0.0-alpha.4", optional = true }
+neotales-migration-libsql = { version = "0.0.0-alpha.4", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 time = "0.3"
