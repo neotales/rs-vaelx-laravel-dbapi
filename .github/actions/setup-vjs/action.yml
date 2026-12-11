@@ -1,0 +1,24 @@
+name: Setup VaelJS
+description: Install the pinned VaelJS runtime with SHA256 verification.
+
+runs:
+  using: composite
+  steps:
+    - name: Install VaelJS v0.0.0-alpha.13
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="v0.0.0-alpha.13"
+        archive="vjs-${version}-linux-amd64.tar.gz"
+        url="https://github.com/neotales/vaeljs/releases/download/${version}/${archive}"
+        expected_sha256="087eb239de58be0d57aeb31c8fbf132c6f4ee3e35838501052a485b193c9d0df"
+
+        workdir="${RUNNER_TEMP}/vjs"
+        bindir="${workdir}/bin"
+        mkdir -p "${bindir}"
+
+        curl -fsSL "${url}" -o "${workdir}/${archive}"
+        echo "${expected_sha256}  ${workdir}/${archive}" | sha256sum -c -
+        tar -xzf "${workdir}/${archive}" -C "${bindir}" vjs
+        chmod +x "${bindir}/vjs"
+        echo "${bindir}" >> "${GITHUB_PATH}"

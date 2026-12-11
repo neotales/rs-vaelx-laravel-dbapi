@@ -1,0 +1,33 @@
+import { execSync } from "vael:exec";
+import process from "node:process";
+
+interface CargoPackage {
+  rust_version?: string | null;
+}
+
+interface CargoMetadata {
+  packages?: CargoPackage[];
+}
+
+function main(): void {
+  const result = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+    stdout: "piped",
+    stderr: "piped",
+  });
+  if (!result.success) {
+    console.error(result.stderrText() || "cargo metadata failed");
+    process.exit(result.code || 1);
+  }
+
+  const metadata = JSON.parse(result.text()) as CargoMetadata;
+  const declared = metadata.packages?.[0]?.rust_version ?? "";
+  console.log(`rust-version: ${declared || "<unset>"}`);
+  if (declared !== "1.100") {
+    console.log(
+      `::error::Cargo.toml must declare rust-version = "1.100", found ${declared || "<unset>"}.`,
+    );
+    process.exit(1);
+  }
+}
+
+main();
