@@ -1,24 +1,29 @@
 name: Setup VaelJS
-description: Install the pinned VaelJS runtime with SHA256 verification.
+description: Install the pinned VaelJS runtime for repository scripts.
 
 runs:
   using: composite
   steps:
-    - name: Install VaelJS v0.0.0-alpha.13
+    - name: Download and verify vjs v0.0.0-alpha.15
       shell: bash
       run: |
         set -euo pipefail
-        version="v0.0.0-alpha.13"
-        archive="vjs-${version}-linux-amd64.tar.gz"
-        url="https://github.com/neotales/vaeljs/releases/download/${version}/${archive}"
-        expected_sha256="087eb239de58be0d57aeb31c8fbf132c6f4ee3e35838501052a485b193c9d0df"
+        version="v0.0.0-alpha.15"
+        asset="vjs-${version}-linux-amd64.tar.gz"
+        url="https://github.com/neotales/vaeljs/releases/download/${version}/${asset}"
+        expected_sha256="293562f6b019ede75eb2f2ff1432553311af3d99c0c48dfbd28ca6601ae33a88"
 
-        workdir="${RUNNER_TEMP}/vjs"
-        bindir="${workdir}/bin"
-        mkdir -p "${bindir}"
+        tmp_dir="${RUNNER_TEMP}/vjs-download"
+        bin_dir="${RUNNER_TEMP}/vjs/bin"
+        mkdir -p "$tmp_dir" "$bin_dir"
 
-        curl -fsSL "${url}" -o "${workdir}/${archive}"
-        echo "${expected_sha256}  ${workdir}/${archive}" | sha256sum -c -
-        tar -xzf "${workdir}/${archive}" -C "${bindir}" vjs
-        chmod +x "${bindir}/vjs"
-        echo "${bindir}" >> "${GITHUB_PATH}"
+        archive="${tmp_dir}/${asset}"
+        curl --proto '=https' --tlsv1.2 -fsSL -o "$archive" "$url"
+        printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum -c -
+
+        tar -xzf "$archive" -C "$bin_dir" vjs
+        chmod +x "${bin_dir}/vjs"
+        rm -rf "$tmp_dir"
+
+        echo "$bin_dir" >> "$GITHUB_PATH"
+        test "$("${bin_dir}/vjs" --version)" = "vjs ${version#v}"

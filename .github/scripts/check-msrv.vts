@@ -1,33 +1,12 @@
-import { execSync } from "vael:exec";
+// Validate the single root package using Cargo's manifest interpretation.
 import process from "node:process";
+import { packageMetadata } from "./lib/package-metadata.vts";
 
-interface CargoPackage {
-  rust_version?: string | null;
+try {
+  const pkg = packageMetadata();
+  console.log(`${pkg.name}: rust-version ${pkg.rust_version}`);
+  console.log("checked 1 package");
+} catch (error) {
+  console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
 }
-
-interface CargoMetadata {
-  packages?: CargoPackage[];
-}
-
-function main(): void {
-  const result = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
-    stdout: "piped",
-    stderr: "piped",
-  });
-  if (!result.success) {
-    console.error(result.stderrText() || "cargo metadata failed");
-    process.exit(result.code || 1);
-  }
-
-  const metadata = JSON.parse(result.text()) as CargoMetadata;
-  const declared = metadata.packages?.[0]?.rust_version ?? "";
-  console.log(`rust-version: ${declared || "<unset>"}`);
-  if (declared !== "1.100") {
-    console.log(
-      `::error::Cargo.toml must declare rust-version = "1.100", found ${declared || "<unset>"}.`,
-    );
-    process.exit(1);
-  }
-}
-
-main();
