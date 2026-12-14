@@ -7,8 +7,8 @@ name: ci
 # the committed Cargo.lock rather than a silently re-resolved graph.
 # `--all-targets` does not run doctests, so doctests are a separate --doc pass.
 # VaelJS is a Linux amd64 binary, so setup-vjs runs only in Linux jobs; the
-# expanded feature lanes run on Linux and the three-OS matrix covers the
-# default and all-features surfaces everywhere.
+# expanded feature lanes run in parallel on Linux and the three-OS matrix covers
+# the default and all-features surfaces everywhere.
 
 on:
   push:
@@ -30,13 +30,40 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  gates:
+    name: gates and fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
+
+      - uses: ./.github/actions/setup-vjs
+
+      - name: Check action pins, MSRV, and release gates (Linux)
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          vjs .github/scripts/check-action-pins.vts
+          vjs .github/scripts/check-msrv.vts
+          vjs .github/scripts/test-release-gates.vts
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
   check:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -48,29 +75,10 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: ci
-
-      - uses: ./.github/actions/setup-vjs
-        if: matrix.os == 'ubuntu-latest'
-
-      - name: Check action pins, MSRV, and release gates (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        env:
-          TMPDIR: ${{ runner.temp }}
-        run: |
-          vjs .github/scripts/check-action-pins.vts
-          vjs .github/scripts/check-msrv.vts
-          vjs .github/scripts/test-release-gates.vts
-
-      - name: Format
-        run: cargo fmt --all -- --check
+          cache-key: ci-workspace
 
       - name: Clippy (all features)
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
-
-      - name: Clippy (no default features, Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
       - name: Test (default features)
         run: cargo test --locked --all-targets
@@ -81,39 +89,63 @@ jobs:
       - name: Doc tests (default features)
         run: cargo test --locked --doc
 
+      - name: Doc tests (all features, Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --all-features --doc
+
       - name: Documentation (all features)
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --all-features --no-deps
 
-      # Expanded feature lanes are Linux-only: they widen the feature matrix
-      # without tripling its cost on Windows and macOS.
-      - name: Test without default features (Linux)
+      - name: Documentation (default features, Linux)
         if: matrix.os == 'ubuntu-latest'
-        run: |
-          cargo test --locked --no-default-features --all-targets
-          cargo test --locked --no-default-features --doc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --no-deps
 
-      - name: Test each optional feature without defaults (Linux)
-        if: matrix.os == 'ubuntu-latest'
+  check-features:
+    name: features (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [backends-1, backends-2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-features-${{ matrix.shard }}
+
+      - name: Test no-default-features and core backend feature matrix
+        if: matrix.shard == 'backends-1'
         run: |
           set -euo pipefail
-          for feature in sqlite postgres mysql mariadb mssql libsql d1; do
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
+          cargo test --locked --no-default-features --all-targets
+          cargo test --locked --no-default-features --doc
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-default-features --no-deps
+          for feature in sqlite postgres mysql; do
             echo "::group::feature $feature"
             cargo test --locked --no-default-features --features "$feature" --all-targets
             cargo test --locked --no-default-features --features "$feature" --doc
             echo "::endgroup::"
           done
 
-      - name: Doc tests (all features, Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo test --locked --all-features --doc
-
-      - name: Documentation (no default features, Linux)
-        if: matrix.os == 'ubuntu-latest'
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --locked --no-default-features --no-deps
+      - name: Test remaining backend feature matrix
+        if: matrix.shard == 'backends-2'
+        run: |
+          set -euo pipefail
+          for feature in mariadb mssql libsql d1; do
+            echo "::group::feature $feature"
+            cargo test --locked --no-default-features --features "$feature" --all-targets
+            cargo test --locked --no-default-features --features "$feature" --doc
+            echo "::endgroup::"
+          done
 
   msrv:
     name: msrv
