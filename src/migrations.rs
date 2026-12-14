@@ -12,7 +12,16 @@ use std::time::Duration;
 use neotales_dbapi::Dialect;
 #[cfg(any(feature = "mysql", feature = "mariadb"))]
 use neotales_dbapi::QueryOptions;
-use neotales_migration::{Migration, Migrations, PersistedHistory};
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql",
+    feature = "libsql"
+))]
+use neotales_migration::PersistedHistory;
+use neotales_migration::{Migration, Migrations};
 
 use crate::cache::ddl_cache_tables;
 use crate::manager::{DbapiManager, DbapiManagerError};
@@ -496,8 +505,9 @@ impl MigrationRegistry {
     ) -> Result<MigrationPlan, MigrationRegistryError> {
         let ordered_enabled = self.resolve_order()?;
         let dialect = resolve_dialect(manager, connection)?;
+        ensure_dialect_compiled(dialect)?;
 
-        let mut modules = Vec::with_capacity(self.modules.len());
+        let mut planned_enabled = Vec::with_capacity(ordered_enabled.len());
         for module in ordered_enabled {
             let migrations = module.migrations_by_dialect.get(&dialect).ok_or_else(|| {
                 MigrationRegistryError::MissingDialectMigrations {
@@ -505,6 +515,11 @@ impl MigrationRegistry {
                     dialect,
                 }
             })?;
+            planned_enabled.push((module, migrations));
+        }
+
+        let mut modules = Vec::with_capacity(self.modules.len());
+        for (module, migrations) in planned_enabled {
             let status = self
                 .inspect_module(manager, connection, dialect, module, Some(migrations))
                 .await?;
@@ -535,8 +550,9 @@ impl MigrationRegistry {
     ) -> Result<MigrationReport, MigrationRegistryError> {
         let ordered = self.resolve_order()?;
         let dialect = resolve_dialect(manager, connection)?;
+        ensure_dialect_compiled(dialect)?;
 
-        let mut applied_modules = Vec::with_capacity(ordered.len());
+        let mut planned = Vec::with_capacity(ordered.len());
         for module in ordered {
             let migrations = module.migrations_by_dialect.get(&dialect).ok_or_else(|| {
                 MigrationRegistryError::MissingDialectMigrations {
@@ -544,6 +560,11 @@ impl MigrationRegistry {
                     dialect,
                 }
             })?;
+            planned.push((module, migrations));
+        }
+
+        let mut applied_modules = Vec::with_capacity(planned.len());
+        for (module, migrations) in planned {
             self.up_module(manager, connection, dialect, module, migrations)
                 .await?;
             applied_modules.push(module.name.clone());
@@ -594,6 +615,7 @@ impl MigrationRegistry {
         }
 
         let dialect = resolve_dialect(manager, connection)?;
+        ensure_dialect_compiled(dialect)?;
         let migrations = module.migrations_by_dialect.get(&dialect).ok_or_else(|| {
             MigrationRegistryError::MissingDialectMigrations {
                 module: module.name.clone(),
@@ -604,6 +626,15 @@ impl MigrationRegistry {
             .await
     }
 
+    #[cfg(any(
+        feature = "sqlite",
+        feature = "postgres",
+        feature = "mysql",
+        feature = "mariadb",
+        feature = "mssql",
+        feature = "libsql"
+    ))]
+    #[allow(clippy::too_many_lines)]
     async fn inspect_module(
         &self,
         manager: &DbapiManager,
@@ -637,10 +668,16 @@ impl MigrationRegistry {
                     self.lock_timeout,
                 )
                 .map_err(|err| MigrationRegistryError::Backend(err.to_string()))?;
-                backend
-                    .inspect(pool.as_ref(), &module.name)
-                    .await
-                    .map_err(|err| MigrationRegistryError::Backend(err.to_string()))?
+                match migrations {
+                    Some(expected) => backend
+                        .inspect_for_definitions(pool.as_ref(), &module.name, expected)
+                        .await
+                        .map_err(|err| MigrationRegistryError::Backend(err.to_string()))?,
+                    None => backend
+                        .inspect(pool.as_ref(), &module.name)
+                        .await
+                        .map_err(|err| MigrationRegistryError::Backend(err.to_string()))?,
+                }
             }
             #[cfg(feature = "mssql")]
             Dialect::Mssql => {
@@ -653,10 +690,16 @@ impl MigrationRegistry {
                     self.lock_timeout,
                 )
                 .map_err(|err| MigrationRegistryError::Backend(err.to_string()))?;
-                backend
-                    .inspect(provider.as_ref(), &module.name)
-                    .await
-                    .map_err(|err| MigrationRegistryError::Backend(err.to_string()))?
+                match migrations {
+                    Some(expected) => backend
+                        .inspect_for_definitions(provider.as_ref(), &module.name, expected)
+                        .await
+                        .map_err(|err| MigrationRegistryError::Backend(err.to_string()))?,
+                    None => backend
+                        .inspect(provider.as_ref(), &module.name)
+                        .await
+                        .map_err(|err| MigrationRegistryError::Backend(err.to_string()))?,
+                }
             }
             #[cfg(feature = "mysql")]
             Dialect::MySql => {
@@ -700,7 +743,33 @@ impl MigrationRegistry {
             other => return Err(MigrationRegistryError::UnsupportedDialect(other)),
         };
 
-        classify_history(module.enabled, history.as_ref(), migrations)
+        classify_history(
+            module.enabled,
+            &module.fingerprint,
+            history.as_ref(),
+            migrations,
+        )
+    }
+
+    #[cfg(not(any(
+        feature = "sqlite",
+        feature = "postgres",
+        feature = "mysql",
+        feature = "mariadb",
+        feature = "mssql",
+        feature = "libsql"
+    )))]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    async fn inspect_module(
+        &self,
+        manager: &DbapiManager,
+        connection: Option<&str>,
+        dialect: Dialect,
+        module: &MigrationModule,
+        migrations: Option<&Migrations>,
+    ) -> Result<ModulePlanStatus, MigrationRegistryError> {
+        let _ = (self, manager, connection, module, migrations);
+        Err(MigrationRegistryError::UnsupportedDialect(dialect))
     }
 
     async fn up_module(
@@ -735,6 +804,7 @@ impl MigrationRegistry {
         .await
     }
 
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn run_module_action(
         &self,
         manager: &DbapiManager,
@@ -1114,46 +1184,102 @@ fn resolve_dialect(
     connection: Option<&str>,
 ) -> Result<Dialect, MigrationRegistryError> {
     let pool = manager.pool(connection)?;
-    Ok(pool.dialect().unwrap_or(Dialect::Sqlite))
+    let Some(dialect) = pool.dialect() else {
+        return Err(MigrationRegistryError::Backend(
+            "target pool does not report a SQL dialect".to_owned(),
+        ));
+    };
+    if !ALL_SQL_DIALECTS.contains(&dialect) {
+        return Err(MigrationRegistryError::UnsupportedDialect(dialect));
+    }
+    Ok(dialect)
 }
 
-fn classify_history(
-    enabled: bool,
-    history: Option<&PersistedHistory>,
-    migrations: Option<&Migrations>,
-) -> Result<ModulePlanStatus, MigrationRegistryError> {
-    match (enabled, history) {
-        (false, Some(hist)) if !hist.applied.is_empty() => {
-            Ok(ModulePlanStatus::DisabledPreviouslyApplied)
-        }
-        (false, _) => Ok(ModulePlanStatus::DisabledNotApplied),
-        (true, None) => Ok(ModulePlanStatus::Pending),
-        (true, Some(hist)) => {
-            let Some(expected) = migrations else {
-                return Ok(ModulePlanStatus::Pending);
-            };
-            if hist.applied.len() > expected.as_slice().len() {
-                return Err(MigrationRegistryError::Backend(
-                    "ledger has more applied migrations than definitions".to_owned(),
-                ));
-            }
-            for (row, def) in hist.applied.iter().zip(expected.as_slice()) {
-                if row.version != def.version() || row.checksum != def.checksum() {
-                    return Err(MigrationRegistryError::Backend(
-                        "applied migration history differs from definition".to_owned(),
-                    ));
-                }
-            }
-            if hist.applied.len() == expected.as_slice().len() {
-                Ok(ModulePlanStatus::UpToDate)
-            } else {
-                Ok(ModulePlanStatus::Pending)
-            }
-        }
+#[allow(clippy::match_like_matches_macro)]
+const fn ensure_dialect_compiled(dialect: Dialect) -> Result<(), MigrationRegistryError> {
+    let supported = match dialect {
+        Dialect::Sqlite => cfg!(feature = "sqlite"),
+        Dialect::Postgres => cfg!(feature = "postgres"),
+        Dialect::MySql => cfg!(feature = "mysql"),
+        Dialect::MariaDb => cfg!(feature = "mariadb"),
+        Dialect::Mssql => cfg!(feature = "mssql"),
+        Dialect::LibSql => cfg!(feature = "libsql"),
+        _ => false,
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(MigrationRegistryError::UnsupportedDialect(dialect))
     }
 }
 
-#[cfg(any(feature = "sqlite", feature = "mysql", feature = "mariadb"))]
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql",
+    feature = "libsql"
+))]
+fn map_migration_core_error(err: neotales_migration::Error) -> MigrationRegistryError {
+    let msg = match err {
+        neotales_migration::Error::BindingDrift => {
+            "migration module fingerprint differs from applied ledger"
+        }
+        neotales_migration::Error::InvalidBaseline => {
+            "applied migration baseline barrier differs from definition"
+        }
+        neotales_migration::Error::UnknownApplied => {
+            "ledger has more applied migrations than definitions"
+        }
+        neotales_migration::Error::Modified => "applied migration checksum differs from definition",
+        neotales_migration::Error::HistoryDrift => {
+            "applied migration history differs from definition"
+        }
+        _ => return MigrationRegistryError::Backend(err.to_string()),
+    };
+    MigrationRegistryError::Backend(msg.to_owned())
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql",
+    feature = "libsql"
+))]
+fn classify_history(
+    enabled: bool,
+    fingerprint: &str,
+    history: Option<&PersistedHistory>,
+    migrations: Option<&Migrations>,
+) -> Result<ModulePlanStatus, MigrationRegistryError> {
+    if !enabled {
+        return Ok(match history {
+            Some(hist) if !hist.applied.is_empty() => ModulePlanStatus::DisabledPreviouslyApplied,
+            _ => ModulePlanStatus::DisabledNotApplied,
+        });
+    }
+    let Some(expected) = migrations else {
+        return Ok(ModulePlanStatus::Pending);
+    };
+    let status = expected
+        .status(history, fingerprint)
+        .map_err(map_migration_core_error)?;
+    if status.pending().is_empty() {
+        Ok(ModulePlanStatus::UpToDate)
+    } else {
+        Ok(ModulePlanStatus::Pending)
+    }
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "libsql"
+))]
 fn unqualified_objects(objects: &[String]) -> Vec<&str> {
     objects
         .iter()

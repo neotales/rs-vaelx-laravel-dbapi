@@ -1,6 +1,9 @@
 //! Dialect-aware SQL helpers and identifier validation.
 
-use neotales_dbapi::{DbType, Dialect, ErrorKind, Parameter, Pool, QueryOptions, Value};
+use std::time::Duration;
+
+use neotales_dbapi::query::TableRef;
+use neotales_dbapi::{DbError, DbType, Dialect, ErrorKind, Parameter, Pool, QueryOptions, Value};
 
 /// Validates an optionally schema-qualified SQL identifier path (`table` or `schema.table`).
 pub(crate) fn validate_identifier_path(path: &str) -> Result<String, laravel::Error> {
@@ -64,6 +67,47 @@ pub(crate) fn i64_param(value: i64) -> Result<Parameter, laravel::Error> {
 
 pub(crate) fn now_unix_secs() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+/// Converts `duration` into whole seconds using saturating ceiling rounding (e.g. `1.5s -> 2s`).
+pub(crate) fn secs_i64(duration: Duration) -> i64 {
+    let base = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
+    if duration.subsec_nanos() > 0 {
+        base.saturating_add(1)
+    } else {
+        base
+    }
+}
+
+/// Validates that `pool` reports one of the six SQL store dialects supported by session/cache/queue drivers.
+pub(crate) fn require_sql_store_dialect(
+    pool: &dyn Pool,
+    label: &str,
+) -> Result<Dialect, laravel::Error> {
+    match pool.dialect() {
+        Some(
+            dialect @ (Dialect::Sqlite
+            | Dialect::Postgres
+            | Dialect::MySql
+            | Dialect::MariaDb
+            | Dialect::Mssql
+            | Dialect::LibSql),
+        ) => Ok(dialect),
+        Some(other) => Err(laravel::Error::msg(format!(
+            "neotales-dbapi {label} does not support dialect `{other}`"
+        ))),
+        None => Err(laravel::Error::msg(format!(
+            "neotales-dbapi {label} requires a known SQL dialect"
+        ))),
+    }
+}
+
+/// Builds a [`TableRef`] from a validated `table` or `schema.table` identifier path.
+pub(crate) fn table_ref(path: &str) -> Result<TableRef, DbError> {
+    match path.split_once('.') {
+        Some((schema, table)) => TableRef::with_schema(schema, table),
+        None => TableRef::new(path),
+    }
 }
 
 /// Checks whether `schema.name` exists in `INFORMATION_SCHEMA.TABLES` on MSSQL.

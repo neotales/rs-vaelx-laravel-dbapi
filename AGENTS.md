@@ -13,7 +13,7 @@ vjs .github/scripts/check-action-pins.vts
 vjs .github/scripts/test-release-gates.vts
 vjs .github/scripts/check-msrv.vts
 # Set TAG to v plus the candidate's actual version:
-TAG=v0.0.0-alpha.3 vjs .github/scripts/check-release-tag.vts
+TAG=v0.1.0 vjs .github/scripts/check-release-tag.vts
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
@@ -30,7 +30,7 @@ cargo test --locked --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-default-features --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 cargo deny --offline --locked check
-cargo audit --deny yanked --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0543
+cargo audit --deny yanked --ignore RUSTSEC-2026-0543
 cargo publish --dry-run --locked
 ```
 

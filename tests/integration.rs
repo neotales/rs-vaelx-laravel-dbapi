@@ -1,4 +1,5 @@
 //! Integration tests for `vaelx-laravel-dbapi`.
+#![cfg(feature = "sqlite")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -518,4 +519,801 @@ async fn dbapi_conditional_migrations_toggle_and_depend_safely() {
         .await
         .expect("down laravel_queue");
     assert!(!sqlite_table_exists(&manager, "jobs").await);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn cache_and_lock_operations_are_atomic_across_independent_stores_and_prune_both_tables() {
+    use vaelx_laravel_dbapi::DbapiCacheStore;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("shared-cache.sqlite");
+    let cfg = DbapiConfig::sqlite(&db_path).auto_migrate(false);
+    let mgr_a = DbapiManager::connect(&cfg).await.expect("connect a");
+    let mgr_b = DbapiManager::connect(&cfg).await.expect("connect b");
+
+    let store_a =
+        Arc::new(DbapiCacheStore::new(mgr_a.default_pool().unwrap(), "cache").expect("cache a"));
+    let store_b =
+        Arc::new(DbapiCacheStore::new(mgr_b.default_pool().unwrap(), "cache").expect("cache b"));
+
+    // Force schema initialization first before spawning races.
+    assert!(store_a.get("init").await.unwrap().is_none());
+    assert!(store_b.get("init").await.unwrap().is_none());
+
+    // Multi-store `add` race on absent key: exactly 1 winner.
+    let mut add_tasks = Vec::new();
+    for i in 0..8 {
+        let store = if i % 2 == 0 {
+            Arc::clone(&store_a)
+        } else {
+            Arc::clone(&store_b)
+        };
+        add_tasks.push(tokio::spawn(async move {
+            store
+                .add("race-key", format!("val-{i}"), Duration::from_secs(30))
+                .await
+                .unwrap()
+        }));
+    }
+    let mut add_wins = 0_usize;
+    for task in add_tasks {
+        if task.await.unwrap() {
+            add_wins += 1;
+        }
+    }
+    assert_eq!(add_wins, 1);
+
+    // Multi-store `acquire_lock` race on absent lock: exactly 1 winner.
+    let mut lock_tasks = Vec::new();
+    for i in 0..8 {
+        let store = if i % 2 == 0 {
+            Arc::clone(&store_a)
+        } else {
+            Arc::clone(&store_b)
+        };
+        lock_tasks.push(tokio::spawn(async move {
+            let owner = format!("worker-{i}");
+            let won = store
+                .acquire_lock("race-lock", &owner, Duration::from_secs(30))
+                .await
+                .unwrap();
+            (owner, won)
+        }));
+    }
+    let mut winners = Vec::new();
+    for task in lock_tasks {
+        let (owner, won) = task.await.unwrap();
+        if won {
+            winners.push(owner);
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    let initial_owner = winners.pop().unwrap();
+    assert_eq!(
+        store_b.lock_owner("race-lock").await.unwrap().as_deref(),
+        Some(initial_owner.as_str())
+    );
+
+    // Multi-store `compare_and_swap(..., None, ...)` race on absent key -> exactly 1 winner.
+    let mut cas_tasks = Vec::new();
+    for i in 0..8 {
+        let store = if i % 2 == 0 {
+            Arc::clone(&store_a)
+        } else {
+            Arc::clone(&store_b)
+        };
+        cas_tasks.push(tokio::spawn(async move {
+            store
+                .compare_and_swap(
+                    "cas-absent",
+                    None,
+                    format!("v-{i}"),
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap()
+        }));
+    }
+    let mut cas_wins = 0_usize;
+    for task in cas_tasks {
+        if task.await.unwrap() {
+            cas_wins += 1;
+        }
+    }
+    assert_eq!(cas_wins, 1);
+
+    // Force `race-lock` and `cas-absent` to expire in storage, then verify takeover & release semantics.
+    let pool_a = mgr_a.default_pool().unwrap();
+    pool_a
+        .execute_async(
+            "UPDATE cache_locks SET expiration = 1 WHERE k = 'race-lock'",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+    // Expired lock must NOT report as released even by matching owner.
+    assert!(
+        !store_a
+            .release_lock("race-lock", &initial_owner)
+            .await
+            .unwrap()
+    );
+
+    // Concurrent takeover of expired lock across both stores -> exactly 1 winner.
+    let mut expired_lock_tasks = Vec::new();
+    for i in 0..8 {
+        let store = if i % 2 == 0 {
+            Arc::clone(&store_a)
+        } else {
+            Arc::clone(&store_b)
+        };
+        expired_lock_tasks.push(tokio::spawn(async move {
+            let owner = format!("takeover-{i}");
+            let won = store
+                .acquire_lock("race-lock", &owner, Duration::from_secs(30))
+                .await
+                .unwrap();
+            (owner, won)
+        }));
+    }
+    let mut takeover_winners = Vec::new();
+    for task in expired_lock_tasks {
+        let (owner, won) = task.await.unwrap();
+        if won {
+            takeover_winners.push(owner);
+        }
+    }
+    assert_eq!(takeover_winners.len(), 1);
+    assert_eq!(
+        store_a.lock_owner("race-lock").await.unwrap().as_deref(),
+        Some(takeover_winners[0].as_str())
+    );
+
+    // `compare_and_swap(Some(cur))` respects current value & active expiry; expired entry allows `None`.
+    pool_a
+        .execute_async(
+            "UPDATE cache SET expiration = 1 WHERE k = 'cas-absent'",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+    let cur_val = store_a
+        .compare_and_swap(
+            "cas-absent",
+            Some("v-0"),
+            "new".to_owned(),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    assert!(!cur_val);
+    assert!(
+        store_a
+            .compare_and_swap(
+                "cas-absent",
+                None,
+                "reborn".to_owned(),
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store_a
+            .compare_and_swap(
+                "cas-absent",
+                Some("wrong"),
+                "fail".to_owned(),
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store_a
+            .compare_and_swap(
+                "cas-absent",
+                Some("reborn"),
+                "v2".to_owned(),
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+    );
+
+    // `prune` deletes expired entries AND expired locks while keeping active entries & locks.
+    store_a
+        .put("expired-entry", "gone".to_owned(), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(
+        store_a
+            .acquire_lock("expired-lock", "old", Duration::from_secs(30))
+            .await
+            .unwrap()
+    );
+    pool_a
+        .execute_async(
+            "UPDATE cache SET expiration = 1 WHERE k = 'expired-entry'",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+    pool_a
+        .execute_async(
+            "UPDATE cache_locks SET expiration = 1 WHERE k = 'expired-lock'",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+
+    store_b.prune().await.unwrap();
+    let expired_cache_rows = pool_a
+        .fetch_scalar_async(
+            "SELECT COUNT(*) FROM cache WHERE k = 'expired-entry'",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+    let expired_lock_rows = pool_a
+        .fetch_scalar_async(
+            "SELECT COUNT(*) FROM cache_locks WHERE k = 'expired-lock'",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(expired_cache_rows, Value::I64(0));
+    assert_eq!(expired_lock_rows, Value::I64(0));
+    assert_eq!(
+        store_a.get("cas-absent").await.unwrap().as_deref(),
+        Some("v2")
+    );
+    assert_eq!(
+        store_a.lock_owner("race-lock").await.unwrap().as_deref(),
+        Some(takeover_winners[0].as_str())
+    );
+
+    // `flush` removes cache entries while preserving active locks.
+    store_a.flush().await.unwrap();
+    assert!(store_a.get("cas-absent").await.unwrap().is_none());
+    assert_eq!(
+        store_a.lock_owner("race-lock").await.unwrap().as_deref(),
+        Some(takeover_winners[0].as_str())
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn queue_fail_rolls_back_atomically_and_rejects_stale_or_cross_pool_settlement() {
+    let cfg = DbapiConfig::sqlite_memory()
+        .replace_session_driver(false)
+        .replace_cache_driver(false)
+        .replace_queue_driver(false);
+    let mgr_a = DbapiManager::connect(&cfg).await.expect("connect a");
+    let mgr_b = DbapiManager::connect(&cfg).await.expect("connect b");
+    let pool_a = mgr_a.default_pool().unwrap();
+    let pool_b = mgr_b.default_pool().unwrap();
+
+    let failed_a = DbapiFailedJobs::new(Arc::clone(&pool_a), "custom_failed").expect("failed a");
+    let queue_a = DbapiQueueDriver::new(Arc::clone(&pool_a), "default", "custom_jobs")
+        .expect("queue a")
+        .with_failed_jobs(failed_a.clone());
+
+    queue_a
+        .push(
+            "default",
+            r#"{"id":"job-atomic-1","ok":true}"#.to_owned(),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    let reserved = queue_a
+        .reserve(&["default".to_owned()])
+        .await
+        .unwrap()
+        .expect("reserved");
+
+    // Pre-create `custom_failed` with a CHECK constraint that rejects `'boom-1'` while permitting
+    // an existing `'old'` row and subsequent `'boom-2'`, forcing an atomic failure mid-tx.
+    pool_a
+        .execute_async(
+            "CREATE TABLE IF NOT EXISTS custom_failed (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL UNIQUE,
+                connection TEXT NOT NULL,
+                queue TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                error TEXT NOT NULL CHECK (error != 'boom-1'),
+                failed_at INTEGER NOT NULL
+            )",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+    pool_a
+        .execute_async(
+            r#"INSERT INTO custom_failed (job_id, connection, queue, payload, error, failed_at)
+               VALUES ('job-atomic-1', 'default', 'default', '{"prior":true}', 'old', 100)"#,
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+
+    // `fail` MUST fail and roll back both `custom_jobs` delete AND prior `custom_failed` delete!
+    assert!(reserved.fail(&laravel::Error::msg("boom-1")).await.is_err());
+    let jobs_count = pool_a
+        .fetch_scalar_async("SELECT COUNT(*) FROM custom_jobs", QueryOptions::new())
+        .await
+        .unwrap();
+    let prior_err: String = pool_a
+        .fetch_all_async(
+            "SELECT error FROM custom_failed WHERE job_id = 'job-atomic-1'",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .read("error")
+        .unwrap();
+    assert_eq!(jobs_count, Value::I64(1));
+    assert_eq!(prior_err, "old");
+
+    // Post-release stale handle settlement (`delete`, `renew`, `release`, `fail`) returns `Lost`.
+    assert_eq!(
+        reserved.release(Duration::ZERO).await.unwrap(),
+        Reservation::Held
+    );
+    assert_eq!(reserved.renew().await.unwrap(), Reservation::Lost);
+    assert_eq!(reserved.delete().await.unwrap(), Reservation::Lost);
+    assert_eq!(
+        reserved.release(Duration::ZERO).await.unwrap(),
+        Reservation::Lost
+    );
+    assert_eq!(
+        reserved.fail(&laravel::Error::msg("late")).await.unwrap(),
+        Failed::Lost
+    );
+    // Job remains safely in `custom_jobs` and can be claimed again cleanly.
+    let reclaimed = queue_a
+        .reserve(&["default".to_owned()])
+        .await
+        .unwrap()
+        .expect("reclaimed");
+    assert_eq!(
+        reclaimed
+            .fail(&laravel::Error::msg("boom-2"))
+            .await
+            .unwrap(),
+        Failed::Kept
+    );
+    let jobs_after = pool_a
+        .fetch_scalar_async("SELECT COUNT(*) FROM custom_jobs", QueryOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(jobs_after, Value::I64(0));
+    let replaced_err: String = pool_a
+        .fetch_all_async(
+            "SELECT error FROM custom_failed WHERE job_id = 'job-atomic-1'",
+            QueryOptions::new(),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .read("error")
+        .unwrap();
+    assert_eq!(replaced_err, "boom-2");
+
+    // Unsupported cross-pool failed-job settlement must reject BEFORE deleting queued job.
+    let cross_failed = DbapiFailedJobs::new(Arc::clone(&pool_b), "other_failed").expect("failed b");
+    let cross_queue = DbapiQueueDriver::new(Arc::clone(&pool_a), "default", "cross_jobs")
+        .expect("cross queue")
+        .with_failed_jobs(cross_failed);
+    cross_queue
+        .push("default", r#"{"id":"cross-1"}"#.to_owned(), Duration::ZERO)
+        .await
+        .unwrap();
+    let cross_reserved = cross_queue
+        .reserve(&["default".to_owned()])
+        .await
+        .unwrap()
+        .expect("cross pop");
+    assert!(
+        cross_reserved
+            .fail(&laravel::Error::msg("split"))
+            .await
+            .is_err()
+    );
+    let cross_survives = pool_a
+        .fetch_scalar_async("SELECT COUNT(*) FROM cross_jobs", QueryOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(cross_survives, Value::I64(1));
+}
+
+#[tokio::test]
+async fn queue_bulk_chunks_and_enforces_payload_byte_budget_before_push_and_bulk() {
+    let cfg = DbapiConfig::sqlite_memory()
+        .replace_session_driver(false)
+        .replace_cache_driver(false)
+        .replace_queue_driver(false);
+    let mgr = DbapiManager::connect(&cfg).await.expect("connect");
+    let pool = mgr.default_pool().unwrap();
+    let queue = DbapiQueueDriver::new(Arc::clone(&pool), "default", "bulk_jobs").expect("queue");
+
+    let payloads_501: Vec<String> = (0..501).map(|i| format!(r#"{{"n":{i}}}"#)).collect();
+    queue.bulk("batch", payloads_501).await.unwrap();
+    let batch_sizes = queue.sizes("batch").await.unwrap().unwrap();
+    assert_eq!(batch_sizes.pending, 501);
+
+    let max_bytes = pool.defaults().limit.bytes();
+    let oversized = "x".repeat(max_bytes);
+    assert!(
+        queue
+            .push("oversized-q", oversized.clone(), Duration::ZERO)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        queue.sizes("oversized-q").await.unwrap().unwrap().pending,
+        0
+    );
+
+    let mut bad_bulk: Vec<String> = (0..502).map(|i| format!(r#"{{"ok":{i}}}"#)).collect();
+    bad_bulk.push(oversized);
+    assert!(queue.bulk("oversized-bulk", bad_bulk).await.is_err());
+    assert_eq!(
+        queue
+            .sizes("oversized-bulk")
+            .await
+            .unwrap()
+            .unwrap()
+            .pending,
+        0
+    );
+}
+
+#[tokio::test]
+async fn failed_jobs_all_is_bounded_while_page_browses_newest_first_past_1000() {
+    let cfg = DbapiConfig::sqlite_memory()
+        .replace_session_driver(false)
+        .replace_cache_driver(false)
+        .replace_queue_driver(false);
+    let mgr = DbapiManager::connect(&cfg).await.expect("connect");
+    let pool = mgr.default_pool().unwrap();
+    let failed = DbapiFailedJobs::new(Arc::clone(&pool), "paged_failed").expect("failed");
+    assert_eq!(failed.count().await.unwrap(), 0);
+
+    {
+        let mut sess = pool.acquire_async().await.unwrap();
+        let mut tx = sess
+            .begin_async(neotales_dbapi::TxOptions::default())
+            .await
+            .unwrap();
+        for i in 1_i64..=1_005 {
+            tx.execute_async(
+                &format!(
+                    "INSERT INTO paged_failed (job_id, connection, queue, payload, error, failed_at)
+                     VALUES ('bulk-fail-{i:04}', 'default', 'default', '{{}}', 'err', {ts})",
+                    ts = 1_000 + i
+                ),
+                QueryOptions::new(),
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit_async().await.unwrap();
+    }
+
+    assert!(failed.all().await.is_err());
+    let first_page = failed.page(1, 25).await.unwrap();
+    assert_eq!(first_page.len(), 25);
+    assert_eq!(first_page[0].job_id, "bulk-fail-1005");
+    assert_eq!(first_page[24].job_id, "bulk-fail-0981");
+    let last_page = failed.page(41, 25).await.unwrap();
+    assert_eq!(last_page.len(), 5);
+    assert_eq!(last_page.last().unwrap().job_id, "bulk-fail-0001");
+}
+
+#[tokio::test]
+async fn migrations_detect_drift_and_reject_missing_late_dialect_before_creating_any_tables() {
+    let mgr_ok = DbapiManager::connect(&DbapiConfig::sqlite_memory().auto_migrate(false))
+        .await
+        .expect("connect");
+
+    // 1. Missing late module dialect fails pre-check BEFORE module A writes any tables.
+    let early_sqlite = MigrationModule::new("early_mod", "early/v1")
+        .unwrap()
+        .dialect(
+            Dialect::Sqlite,
+            Migrations::new(vec![
+                Migration::new(1, "init_early", "CREATE TABLE early_tbl (id INT)", None).unwrap(),
+            ])
+            .unwrap(),
+        );
+    let late_pg_only = MigrationModule::new("late_pg_only", "late/v1")
+        .unwrap()
+        .depends_on("early_mod")
+        .dialect(
+            Dialect::Postgres,
+            Migrations::new(vec![
+                Migration::new(1, "init_pg", "CREATE TABLE pg_tbl (id INT)", None).unwrap(),
+            ])
+            .unwrap(),
+        );
+    let incomplete_reg = MigrationRegistry::new("preflight_ledger")
+        .unwrap()
+        .register(early_sqlite)
+        .unwrap()
+        .register(late_pg_only)
+        .unwrap();
+    let err = incomplete_reg
+        .migrate_up(&mgr_ok, None)
+        .await
+        .expect_err("missing dialect on late module must fail before any write");
+    assert!(matches!(
+        err,
+        MigrationRegistryError::MissingDialectMigrations {
+            ref module,
+            dialect: Dialect::Sqlite,
+        } if module == "late_pg_only"
+    ));
+    assert!(!sqlite_table_exists(&mgr_ok, "early_tbl").await);
+    assert!(!sqlite_table_exists(&mgr_ok, "preflight_ledger").await);
+
+    // 2. Fingerprint drift / history drift fails `plan`.
+    let mod_v1 = MigrationModule::new("drift_mod", "drift/v1")
+        .unwrap()
+        .dialect(
+            Dialect::Sqlite,
+            Migrations::new(vec![
+                Migration::new(1, "init_drift", "CREATE TABLE drift_tbl (id INT)", None).unwrap(),
+            ])
+            .unwrap(),
+        );
+    MigrationRegistry::new("drift_ledger")
+        .unwrap()
+        .register(mod_v1)
+        .unwrap()
+        .migrate_up(&mgr_ok, None)
+        .await
+        .unwrap();
+
+    let mod_v2_drift = MigrationModule::new("drift_mod", "drift/v2")
+        .unwrap()
+        .dialect(
+            Dialect::Sqlite,
+            Migrations::new(vec![
+                Migration::new(1, "init_drift", "CREATE TABLE drift_tbl (id INT)", None).unwrap(),
+            ])
+            .unwrap(),
+        );
+    let drift_plan = MigrationRegistry::new("drift_ledger")
+        .unwrap()
+        .register(mod_v2_drift)
+        .unwrap()
+        .plan(&mgr_ok, None)
+        .await;
+    assert!(matches!(
+        drift_plan,
+        Err(MigrationRegistryError::Backend(_))
+    ));
+}
+
+#[derive(Queueable)]
+struct AlwaysFailJob;
+
+#[job(name = "dbapi_test.always_fail", tries = 1)]
+impl AlwaysFailJob {
+    async fn handle(self) -> laravel::Result<()> {
+        tokio::task::yield_now().await;
+        Err(laravel::Error::msg("intentional job failure"))
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn provider_wiring_avoids_shadow_defaults_honors_explicit_discard_and_custom_failed_table() {
+    use laravel::config::queue::{DatabaseFailedJobs, FailedJobs};
+    use laravel::config::{Config, Env};
+    use laravel::container::Registrar;
+    use laravel::foundation::ServiceProvider;
+
+    #[derive(Clone)]
+    struct DiscardFailedJobsProvider;
+
+    impl ServiceProvider for DiscardFailedJobsProvider {
+        fn config(&self, config: &mut Config, _env: &Env) {
+            config.queue.failed = FailedJobs::Discard;
+        }
+
+        fn register(&self, _app: &mut Registrar) {}
+    }
+
+    #[derive(Clone)]
+    struct CustomFailedTableProvider(&'static str);
+
+    impl ServiceProvider for CustomFailedTableProvider {
+        fn config(&self, config: &mut Config, _env: &Env) {
+            config.queue.failed = FailedJobs::Database(DatabaseFailedJobs::new().table(self.0));
+        }
+
+        fn register(&self, _app: &mut Registrar) {}
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let custom_db_path = dir.path().join("custom-wiring.sqlite");
+
+    // 1. Custom table names and non-default connection name produce zero shadow default tables.
+    let cfg = DbapiConfig::with_default(
+        "app_sqlite",
+        vaelx_laravel_dbapi::DbapiConnectionConfig::sqlite(&custom_db_path),
+    );
+    let app = Application::configure()
+        .with_env("APP_KEY", test_app_key())
+        .with_env("SESSION_DRIVER", "database")
+        .with_env("SESSION_CONNECTION", "app_sqlite")
+        .with_env("SESSION_TABLE", "app_sessions")
+        .with_env("CACHE_STORE", "database")
+        .with_env("DB_CACHE_CONNECTION", "app_sqlite")
+        .with_env("DB_CACHE_TABLE", "app_cache")
+        .with_env("DB_CACHE_LOCK_CONNECTION", "app_sqlite")
+        .with_env("DB_CACHE_LOCK_TABLE", "app_cache_locks")
+        .with_env("QUEUE_CONNECTION", "database")
+        .with_env("DB_QUEUE_CONNECTION", "app_sqlite")
+        .with_env("DB_QUEUE_TABLE", "app_jobs")
+        .with_env("DB_QUEUE_FAILED_CONNECTION", "app_sqlite")
+        .with_env("DB_QUEUE_FAILED_TABLE", "app_failed_jobs")
+        .with_dbapi(cfg)
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.post("/s", |req: Request| async move {
+                    req.session()?.put("k", "v");
+                    Ok::<_, laravel::Error>(StatusCode::NO_CONTENT)
+                });
+            });
+        })
+        .create();
+    app.boot().await.expect("boot custom app");
+
+    app.post("/s").await.assert_status(204);
+    app.scope(async || {
+        laravel::cache::manager()
+            .default_store()
+            .unwrap()
+            .put("k", &"v".to_owned(), Duration::from_secs(10))
+            .await
+            .unwrap();
+        AlwaysFailJob.dispatch().await.unwrap();
+    })
+    .await;
+    let _ = app.command("queue:work --stop-when-empty").await;
+
+    let manager = app.resolve::<DbapiManager>().await;
+    for expected in [
+        "app_sessions",
+        "app_cache",
+        "app_cache_locks",
+        "app_jobs",
+        "app_failed_jobs",
+    ] {
+        assert!(
+            sqlite_table_exists(&manager, expected).await,
+            "expected custom table {expected}"
+        );
+    }
+    for shadow in ["sessions", "cache", "cache_locks", "jobs", "failed_jobs"] {
+        assert!(
+            !sqlite_table_exists(&manager, shadow).await,
+            "shadow default table {shadow} must not be created"
+        );
+    }
+
+    // 2. Explicit `FailedJobs::Discard` prior to `with_dbapi` attaches no `DbapiFailedJobs` storage.
+    let discard_app = Application::configure()
+        .with_env("APP_KEY", test_app_key())
+        .with_env("QUEUE_CONNECTION", "database")
+        .with_providers(|providers| {
+            providers.add(DiscardFailedJobsProvider);
+        })
+        .with_dbapi(DbapiConfig::sqlite_memory().auto_migrate(false))
+        .create();
+    discard_app.boot().await.expect("boot discard app");
+    let discard_mgr = discard_app.resolve::<DbapiManager>().await;
+    discard_app
+        .scope(async || {
+            AlwaysFailJob.dispatch().await.unwrap();
+        })
+        .await;
+    let _ = discard_app.command("queue:work --stop-when-empty").await;
+    assert!(sqlite_table_exists(&discard_mgr, "jobs").await);
+    let remaining_jobs = discard_mgr
+        .default_pool()
+        .unwrap()
+        .fetch_scalar_async("SELECT COUNT(*) FROM jobs", QueryOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(remaining_jobs, Value::I64(0));
+    assert!(!sqlite_table_exists(&discard_mgr, "failed_jobs").await);
+
+    // 2b. Even with `auto_migrate(true)`, explicit `Discard` persists 0 failed rows when a job fails.
+    let discard_auto_app = Application::configure()
+        .with_env("APP_KEY", test_app_key())
+        .with_env("QUEUE_CONNECTION", "database")
+        .with_providers(|providers| {
+            providers.add(DiscardFailedJobsProvider);
+        })
+        .with_dbapi(DbapiConfig::sqlite_memory())
+        .create();
+    discard_auto_app
+        .boot()
+        .await
+        .expect("boot discard auto app");
+    discard_auto_app
+        .scope(async || {
+            AlwaysFailJob.dispatch().await.unwrap();
+        })
+        .await;
+    let _ = discard_auto_app
+        .command("queue:work --stop-when-empty")
+        .await;
+    let discard_auto_mgr = discard_auto_app.resolve::<DbapiManager>().await;
+    let failed_count = discard_auto_mgr
+        .default_pool()
+        .unwrap()
+        .fetch_scalar_async("SELECT COUNT(*) FROM failed_jobs", QueryOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(failed_count, Value::I64(0));
+
+    // 3. Prior provider `FailedJobs::Database` table override is preserved and persists failed jobs,
+    //    and connection split fails explicitly.
+    let override_app = Application::configure()
+        .with_env("APP_KEY", test_app_key())
+        .with_env("QUEUE_CONNECTION", "database")
+        .with_providers(|providers| {
+            providers.add(CustomFailedTableProvider("dead_letters"));
+        })
+        .with_dbapi(DbapiConfig::sqlite_memory())
+        .create();
+    override_app.boot().await.expect("boot override app");
+    override_app
+        .scope(async || {
+            AlwaysFailJob.dispatch().await.unwrap();
+        })
+        .await;
+    override_app
+        .command("queue:work --stop-when-empty")
+        .await
+        .assert_successful();
+    let omgr = override_app.resolve::<DbapiManager>().await;
+    assert!(sqlite_table_exists(&omgr, "dead_letters").await);
+    let dead_count = omgr
+        .default_pool()
+        .unwrap()
+        .fetch_scalar_async("SELECT COUNT(*) FROM dead_letters", QueryOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(dead_count, Value::I64(1));
+    assert!(!sqlite_table_exists(&omgr, "failed_jobs").await);
+
+    let mut split_cfg = DbapiConfig::sqlite_memory();
+    split_cfg.connections.insert(
+        "secondary".to_owned(),
+        vaelx_laravel_dbapi::DbapiConnectionConfig::sqlite_memory(),
+    );
+    let split_app = Application::configure()
+        .with_env("APP_KEY", test_app_key())
+        .with_env("QUEUE_CONNECTION", "database")
+        .with_env("DB_QUEUE_FAILED_CONNECTION", "secondary")
+        .with_dbapi(split_cfg)
+        .create();
+    let split_res = split_app
+        .scope(async || AlwaysFailJob.dispatch().await)
+        .await;
+    assert!(split_res.is_err());
 }

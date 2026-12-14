@@ -165,7 +165,9 @@ impl DbapiManager {
             connections.insert(name.clone(), entry);
         }
 
-        if !connections.is_empty() && !connections.contains_key(&config.default_connection) {
+        if !config.default_connection.is_empty()
+            && !connections.contains_key(&config.default_connection)
+        {
             return Err(DbapiManagerError::UnknownConnection(
                 config.default_connection.clone(),
             ));
@@ -487,6 +489,7 @@ async fn connect_libsql(
     Ok(entry)
 }
 
+#[allow(clippy::unused_async)]
 async fn connect_one(
     name: &str,
     config: &DbapiConnectionConfig,

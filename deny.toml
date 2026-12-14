@@ -24,15 +24,10 @@ version = 2
 yanked = "deny"
 unmaintained = "transitive"
 ignore = [
-  # rustls-pemfile 2.2.0 is pulled transitively by neotales-dbapi-tls 0.0.0-alpha.5
-  # (behind postgres, mysql, and mariadb features); no upgrade is available until
-  # neotales-dbapi-tls switches to rustls-pki-types::pem::PemObject. Delete when
-  # neotales-dbapi-tls removes the rustls-pemfile dependency.
-  { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 is a transitive dependency of neotales-dbapi-tls 0.0.0-alpha.5 (postgres/mysql/mariadb features); delete when neotales-dbapi-tls migrates to rustls-pki-types" },
   # chrono 0.4.46 is pulled transitively by worker 0.9.0 via neotales-dbapi-d1
-  # 0.0.0-alpha.5 (behind the d1 feature on wasm32-unknown-unknown). Delete when
+  # 0.1.0 (behind the d1 feature on wasm32-unknown-unknown). Delete when
   # neotales-dbapi-d1 / worker upgrades past chrono 0.4.46 or drops chrono.
-  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.46 is a transitive dependency of worker 0.9.0 via neotales-dbapi-d1 0.0.0-alpha.5 (d1 feature on wasm32-unknown-unknown); delete when worker drops or updates chrono" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.46 is a transitive dependency of worker 0.9.0 via neotales-dbapi-d1 0.1.0 (d1 feature on wasm32-unknown-unknown); delete when worker drops or updates chrono" },
 ]
 
 [licenses]

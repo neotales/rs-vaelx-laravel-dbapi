@@ -9,7 +9,8 @@ use neotales_dbapi::{Dialect, ErrorKind, Pool, QueryOptions};
 use tokio::sync::OnceCell;
 
 use crate::sql::{
-    i64_param, now_unix_secs, opt_text_param, placeholder, text_param, validate_identifier_path,
+    i64_param, now_unix_secs, opt_text_param, placeholder, require_sql_store_dialect, text_param,
+    validate_identifier_path,
 };
 
 /// Laravel `SessionStore` storing encrypted/serialized sessions in a `neotales_dbapi::Pool`.
@@ -72,10 +73,11 @@ impl DbapiSessionStore {
     /// Creates a session store against `pool` using `table`.
     ///
     /// # Errors
-    /// Fails when `table` is not a valid SQL identifier path (`table` or `schema.table`).
+    /// Fails when `table` is not a valid SQL identifier path (`table` or `schema.table`) or
+    /// when `pool` reports an unknown or unsupported dialect.
     pub fn new(pool: Arc<dyn Pool>, table: impl AsRef<str>) -> laravel::Result<Self> {
+        let dialect = require_sql_store_dialect(pool.as_ref(), "session store")?;
         let table = validate_identifier_path(table.as_ref())?;
-        let dialect = pool.dialect().unwrap_or(Dialect::Sqlite);
         Ok(Self {
             pool,
             dialect,

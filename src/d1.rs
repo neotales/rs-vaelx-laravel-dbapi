@@ -53,20 +53,32 @@ impl D1ModelBridge {
         Ok(built)
     }
 
-    /// Builds and renders an `INSERT` statement for `M::TABLE` with model timestamps applied.
+    /// Builds and renders an `INSERT` statement for `M::TABLE` with reserved model timestamps
+    /// populated automatically.
+    ///
+    /// Callers must omit configured `DbModel::CREATED_AT` / `DbModel::UPDATED_AT` fields from
+    /// `row`; supplying an explicit duplicate assignment surfaces `ErrorKind::InvalidArgument`
+    /// during rendering.
     ///
     /// # Errors
-    /// Returns [`DbError`] if rendering or D1 numeric validation fails.
+    /// Returns [`DbError`] if rendering (including duplicate reserved timestamps) or D1 numeric
+    /// validation fails.
     pub fn render_insert<M: DbModel>(row: NamedRow) -> Result<BuiltQuery, DbError> {
         let row = apply_insert_timestamps::<M>(row);
         let stmt = Insert::into(M::TABLE).row(row);
         Self::render_query(&stmt)
     }
 
-    /// Serializes `model` via [`ToRow`] and renders a D1-validated `INSERT` statement.
+    /// Serializes `model` via [`ToRow`] and renders a D1-validated `INSERT` statement with reserved
+    /// model timestamps populated automatically.
+    ///
+    /// Write DTOs must omit configured `DbModel::CREATED_AT` / `DbModel::UPDATED_AT` fields (or
+    /// annotate them `#[db(skip_if_none)]` with `None`); supplying an explicit duplicate surfaces
+    /// `ErrorKind::InvalidArgument` during rendering.
     ///
     /// # Errors
-    /// Returns [`DbError`] if rendering or D1 numeric validation fails.
+    /// Returns [`DbError`] if rendering (including duplicate reserved timestamps) or D1 numeric
+    /// validation fails.
     pub fn render_insert_model<M: DbModel, T: ToRow>(model: &T) -> Result<BuiltQuery, DbError> {
         Self::render_insert::<M>(model.to_named_row())
     }

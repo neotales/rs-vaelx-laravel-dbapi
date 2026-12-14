@@ -5,28 +5,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::queue::{Driver, Failed, LEASE, QueueSizes, Reservation, ReservedJob};
-use neotales_dbapi::{DbType, Dialect, Parameter, Pool, QueryOptions, Row, Value};
+use neotales_dbapi::query::{IntoColumnExpr as _, OrderBy, Select};
+use neotales_dbapi::{
+    DbType, Dialect, Parameter, Pool, QueryOptions, Row, Transaction, TxOptions, Value,
+};
 use tokio::sync::OnceCell;
 
-use crate::sql::{i64_param, now_unix_secs, placeholder, text_param, validate_identifier_path};
+use crate::sql::{
+    i64_param, now_unix_secs, placeholder, require_sql_store_dialect, secs_i64, table_ref,
+    text_param, validate_identifier_path,
+};
 
 const BULK_ROWS: usize = 500;
+const MSSQL_BULK_ROWS: usize = 300;
 const CANDIDATES: usize = 5;
+const CLAIM_COLUMN_METADATA_BYTES: usize = "queue".len() + "payload".len();
 
 fn i64_opt_param(value: Option<i64>) -> Result<Parameter, laravel::Error> {
     match value {
         Some(v) => i64_param(v),
         None => Parameter::new(DbType::I64, Value::Null(DbType::I64))
             .map_err(|err| laravel::Error::msg(format!("invalid null i64 parameter: {err}"))),
-    }
-}
-
-fn secs_i64(duration: Duration) -> i64 {
-    let base = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
-    if duration.subsec_nanos() > 0 {
-        base.saturating_add(1)
-    } else {
-        base
     }
 }
 
@@ -181,11 +180,10 @@ impl DbapiFailedJobs {
     ///
     /// # Errors
     ///
-    /// Returns an error if `table` is not a valid SQL identifier or the pool has no fixed dialect.
+    /// Returns an error if `table` is not a valid SQL identifier or the pool reports an unknown or
+    /// unsupported dialect.
     pub fn new(pool: Arc<dyn Pool>, table: impl AsRef<str>) -> laravel::Result<Self> {
-        let dialect = pool.dialect().ok_or_else(|| {
-            laravel::Error::msg("neotales-dbapi failed-jobs store requires a known dialect")
-        })?;
+        let dialect = require_sql_store_dialect(pool.as_ref(), "failed-jobs store")?;
         let table = validate_identifier_path(table.as_ref())?;
         Ok(Self {
             pool,
@@ -217,21 +215,18 @@ impl DbapiFailedJobs {
         placeholder(self.dialect, idx)
     }
 
-    /// Inserts or replaces a failed job record by `job_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database write fails.
-    pub async fn record(&self, job: &FailedJobRecord) -> laravel::Result<()> {
-        self.ensure_table().await?;
+    async fn replace_in_tx(
+        &self,
+        tx: &mut dyn Transaction<'_>,
+        job: &FailedJobRecord,
+    ) -> laravel::Result<()> {
         let delete_sql = format!(
             "DELETE FROM {table} WHERE job_id = {p1}",
             table = self.table,
             p1 = self.p(1)
         );
         let del_params = [text_param(&job.job_id)?];
-        self.pool
-            .execute_async(&delete_sql, QueryOptions::new().bind_all(&del_params))
+        tx.execute_async(&delete_sql, QueryOptions::new().bind_all(&del_params))
             .await
             .map_err(|err| laravel::Error::msg(format!("failed_jobs cleanup failed: {err}")))?;
 
@@ -254,18 +249,47 @@ impl DbapiFailedJobs {
             text_param(&job.error)?,
             i64_param(job.failed_at)?,
         ];
-        self.pool
-            .execute_async(&insert_sql, QueryOptions::new().bind_all(&params))
+        tx.execute_async(&insert_sql, QueryOptions::new().bind_all(&params))
             .await
             .map_err(|err| laravel::Error::msg(format!("failed_jobs insert failed: {err}")))?;
         Ok(())
     }
 
-    /// Lists all recorded failed jobs, newest first.
+    /// Inserts or replaces a failed job record by `job_id` atomically inside one transaction.
     ///
     /// # Errors
     ///
-    /// Returns an error if the query or row decoding fails.
+    /// Returns an error if the database write fails (rolling back any cleanup of a prior record).
+    pub async fn record(&self, job: &FailedJobRecord) -> laravel::Result<()> {
+        self.ensure_table().await?;
+        let mut session = self
+            .pool
+            .acquire_async()
+            .await
+            .map_err(|err| laravel::Error::msg(format!("failed_jobs acquire failed: {err}")))?;
+        let mut tx = session
+            .begin_async(TxOptions::default())
+            .await
+            .map_err(|err| laravel::Error::msg(format!("failed_jobs tx begin failed: {err}")))?;
+        if let Err(err) = self.replace_in_tx(&mut *tx, job).await {
+            tx.rollback_async().await.ok();
+            return Err(err);
+        }
+        tx.commit_async()
+            .await
+            .map_err(|err| laravel::Error::msg(format!("failed_jobs commit failed: {err}")))?;
+        Ok(())
+    }
+
+    /// Lists recorded failed jobs, newest first, bounded by the pool's default fetch limit
+    /// (`RowLimit::DEFAULT`: 1,000 rows / 1 MiB).
+    ///
+    /// Use [`Self::page`] to browse larger failed-job histories in bounded pages without hitting
+    /// the single-fetch row or byte limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query overflows the pool's default fetch limit or decoding fails.
     pub async fn all(&self) -> laravel::Result<Vec<FailedJobRecord>> {
         self.ensure_table().await?;
         let sql = format!(
@@ -279,6 +303,57 @@ impl DbapiFailedJobs {
             .await
             .map_err(|err| laravel::Error::msg(format!("failed_jobs select failed: {err}")))?;
 
+        rows.iter().map(decode_failed_row).collect()
+    }
+
+    /// Lists one 1-based page of failed jobs, newest first, within the pool's fetch budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `per_page` exceeds the pool's row limit, `page` offset overflows, or
+    /// querying/decoding fails.
+    pub async fn page(&self, page: u64, per_page: u64) -> laravel::Result<Vec<FailedJobRecord>> {
+        self.ensure_table().await?;
+        let current_page = page.max(1);
+        let per_page = per_page.max(1);
+        let pool_limit = self.pool.defaults().limit;
+        let max_rows = u64::try_from(pool_limit.rows()).unwrap_or(u64::MAX);
+        if per_page > max_rows {
+            return Err(laravel::Error::msg(format!(
+                "failed_jobs page size `{per_page}` exceeds pool row limit `{max_rows}`"
+            )));
+        }
+        let per_page_usize = usize::try_from(per_page)
+            .map_err(|_| laravel::Error::msg("failed_jobs page size out of range"))?;
+        let offset = (current_page - 1)
+            .checked_mul(per_page)
+            .ok_or_else(|| laravel::Error::msg("failed_jobs page offset overflow"))?;
+
+        let table = table_ref(&self.table)
+            .map_err(|err| laravel::Error::msg(format!("invalid failed_jobs table: {err}")))?;
+        let stmt = Select::from_table(table)
+            .columns([
+                "job_id",
+                "connection",
+                "queue",
+                "payload",
+                "error",
+                "failed_at",
+            ])
+            .map_err(|err| laravel::Error::msg(format!("failed_jobs select build failed: {err}")))?
+            .order_by(OrderBy::desc("id".into_column_expr()))
+            .limit(per_page)
+            .offset(offset);
+        let limit = pool_limit.intersect(
+            pool_limit
+                .with_rows(per_page_usize)
+                .map_err(|err| laravel::Error::msg(format!("failed_jobs limit invalid: {err}")))?,
+        );
+        let rows = self
+            .pool
+            .fetch_all_query_async(&stmt, limit)
+            .await
+            .map_err(|err| laravel::Error::msg(format!("failed_jobs page failed: {err}")))?;
         rows.iter().map(decode_failed_row).collect()
     }
 
@@ -384,15 +459,14 @@ impl DbapiQueueDriver {
     ///
     /// # Errors
     ///
-    /// Returns an error if `table` is not a valid SQL identifier or `pool` has no known dialect.
+    /// Returns an error if `table` is not a valid SQL identifier or `pool` reports an unknown or
+    /// unsupported SQL dialect.
     pub fn new(
         pool: Arc<dyn Pool>,
         connection_name: impl Into<String>,
         table: impl AsRef<str>,
     ) -> laravel::Result<Self> {
-        let dialect = pool.dialect().ok_or_else(|| {
-            laravel::Error::msg("neotales-dbapi queue driver requires a known SQL dialect")
-        })?;
+        let dialect = require_sql_store_dialect(pool.as_ref(), "queue driver")?;
         let table = validate_identifier_path(table.as_ref())?;
         Ok(Self {
             pool,
@@ -437,6 +511,31 @@ impl DbapiQueueDriver {
 
     fn p(&self, idx: usize) -> String {
         placeholder(self.dialect, idx)
+    }
+
+    pub(crate) fn bulk_chunk_rows_for_dialect(dialect: Dialect) -> usize {
+        let by_dialect = dialect
+            .max_parameters()
+            .map_or(BULK_ROWS, |m| (m as usize / 6).clamp(1, BULK_ROWS));
+        if dialect == Dialect::Mssql {
+            by_dialect.min(MSSQL_BULK_ROWS)
+        } else {
+            by_dialect
+        }
+    }
+
+    fn validate_job_budget(&self, queue: &str, payload: &str) -> laravel::Result<()> {
+        let byte_limit = self.pool.defaults().limit.bytes();
+        let row_bytes = CLAIM_COLUMN_METADATA_BYTES
+            .checked_add(queue.len())
+            .and_then(|n| n.checked_add(payload.len()))
+            .ok_or_else(|| laravel::Error::msg("queued job payload byte size overflow"))?;
+        if row_bytes > byte_limit {
+            return Err(laravel::Error::msg(format!(
+                "queued job exceeds pool fetch byte budget ({row_bytes} > {byte_limit} bytes)"
+            )));
+        }
+        Ok(())
     }
 
     fn insert_sql(&self) -> String {
@@ -577,6 +676,7 @@ impl Driver for DbapiQueueDriver {
     type Job = DbapiReservedJob;
 
     async fn push(&self, queue: &str, payload: String, delay: Duration) -> laravel::Result<()> {
+        self.validate_job_budget(queue, &payload)?;
         self.ensure_table().await?;
         let now = now_unix_secs();
         let available_at = now.saturating_add(secs_i64(delay));
@@ -621,12 +721,16 @@ impl Driver for DbapiQueueDriver {
     }
 
     async fn bulk(&self, queue: &str, payloads: Vec<String>) -> laravel::Result<()> {
-        self.ensure_table().await?;
         if payloads.is_empty() {
             return Ok(());
         }
+        for payload in &payloads {
+            self.validate_job_budget(queue, payload)?;
+        }
+        self.ensure_table().await?;
         let now = now_unix_secs();
-        for chunk in payloads.chunks(BULK_ROWS) {
+        let chunk_rows = Self::bulk_chunk_rows_for_dialect(self.dialect);
+        for chunk in payloads.chunks(chunk_rows) {
             let mut sql = format!(
                 "INSERT INTO {table} (queue, payload, attempts, reserved_at, available_at, created_at) VALUES ",
                 table = self.table
@@ -787,6 +891,7 @@ impl ReservedJob for DbapiReservedJob {
     }
 
     async fn renew(&self) -> laravel::Result<Reservation> {
+        let reserved_at = now_unix_secs();
         let sql = format!(
             "UPDATE {table} SET reserved_at = {p1} \
              WHERE id = {p2} AND attempts = {p3} AND reserved_at IS NOT NULL",
@@ -796,7 +901,7 @@ impl ReservedJob for DbapiReservedJob {
             p3 = self.driver.p(3),
         );
         let params = [
-            i64_param(now_unix_secs())?,
+            i64_param(reserved_at)?,
             i64_param(self.id)?,
             i64_param(i64::from(self.attempts))?,
         ];
@@ -806,16 +911,40 @@ impl ReservedJob for DbapiReservedJob {
             .execute_async(&sql, QueryOptions::new().bind_all(&params))
             .await
             .map_err(|err| laravel::Error::msg(format!("queue renew failed: {err}")))?;
-        Ok(if affected > 0 {
-            Reservation::Held
-        } else {
-            Reservation::Lost
-        })
+        if affected > 0 {
+            return Ok(Reservation::Held);
+        }
+        if matches!(self.driver.dialect, Dialect::MySql | Dialect::MariaDb) {
+            let check_sql = format!(
+                "SELECT reserved_at FROM {table} WHERE id = {p1} AND attempts = {p2}",
+                table = self.driver.table,
+                p1 = self.driver.p(1),
+                p2 = self.driver.p(2),
+            );
+            let check_params = [i64_param(self.id)?, i64_param(i64::from(self.attempts))?];
+            if let Some(row) = self
+                .driver
+                .pool
+                .fetch_all_async(&check_sql, QueryOptions::new().bind_all(&check_params))
+                .await
+                .map_err(|err| laravel::Error::msg(format!("queue renew confirm failed: {err}")))?
+                .into_iter()
+                .next()
+            {
+                let current_reserved: Option<i64> = row.read("reserved_at").map_err(|err| {
+                    laravel::Error::msg(format!("queue `reserved_at` decode failed: {err}"))
+                })?;
+                if current_reserved == Some(reserved_at) {
+                    return Ok(Reservation::Held);
+                }
+            }
+        }
+        Ok(Reservation::Lost)
     }
 
     async fn delete(&self) -> laravel::Result<Reservation> {
         let sql = format!(
-            "DELETE FROM {table} WHERE id = {p1} AND attempts = {p2}",
+            "DELETE FROM {table} WHERE id = {p1} AND attempts = {p2} AND reserved_at IS NOT NULL",
             table = self.driver.table,
             p1 = self.driver.p(1),
             p2 = self.driver.p(2),
@@ -838,7 +967,7 @@ impl ReservedJob for DbapiReservedJob {
         let available_at = now_unix_secs().saturating_add(secs_i64(delay));
         let sql = format!(
             "UPDATE {table} SET reserved_at = {p1}, available_at = {p2} \
-             WHERE id = {p3} AND attempts = {p4}",
+             WHERE id = {p3} AND attempts = {p4} AND reserved_at IS NOT NULL",
             table = self.driver.table,
             p1 = self.driver.p(1),
             p2 = self.driver.p(2),
@@ -865,27 +994,224 @@ impl ReservedJob for DbapiReservedJob {
     }
 
     async fn fail(&self, error: &laravel::Error) -> laravel::Result<Failed> {
-        match self.delete().await? {
-            Reservation::Lost => Ok(Failed::Lost),
-            Reservation::Held => {
-                let Some(failed_store) = &self.driver.failed else {
-                    return Ok(Failed::Removed);
-                };
-                let job_id = serde_json::from_str::<serde_json::Value>(&self.payload)
-                    .ok()
-                    .and_then(|v| v.get("id")?.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| format!("dbapi-job-{}", self.id));
-                let record = FailedJobRecord {
-                    job_id,
-                    connection: self.driver.connection_name.clone(),
-                    queue: self.queue.clone(),
-                    payload: self.payload.clone(),
-                    error: error.to_string(),
-                    failed_at: now_unix_secs(),
-                };
-                failed_store.record(&record).await?;
-                Ok(Failed::Kept)
-            }
+        let Some(failed_store) = &self.driver.failed else {
+            return Ok(match self.delete().await? {
+                Reservation::Lost => Failed::Lost,
+                Reservation::Held => Failed::Removed,
+            });
+        };
+
+        if !Arc::ptr_eq(&self.driver.pool, &failed_store.pool) {
+            return Err(laravel::Error::msg(
+                "cross-pool failed-job settlement is not supported; keep failed_jobs on the same \
+                 connection pool as jobs",
+            ));
         }
+
+        self.driver.ensure_table().await?;
+        failed_store.ensure_table().await?;
+
+        let job_id = serde_json::from_str::<serde_json::Value>(&self.payload)
+            .ok()
+            .and_then(|v| v.get("id")?.as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("dbapi-job-{}", self.id));
+        let record = FailedJobRecord {
+            job_id,
+            connection: self.driver.connection_name.clone(),
+            queue: self.queue.clone(),
+            payload: self.payload.clone(),
+            error: error.to_string(),
+            failed_at: now_unix_secs(),
+        };
+
+        let mut session = self
+            .driver
+            .pool
+            .acquire_async()
+            .await
+            .map_err(|err| laravel::Error::msg(format!("queue fail acquire failed: {err}")))?;
+        let mut tx = session
+            .begin_async(TxOptions::default())
+            .await
+            .map_err(|err| laravel::Error::msg(format!("queue fail tx begin failed: {err}")))?;
+
+        let delete_sql = format!(
+            "DELETE FROM {table} WHERE id = {p1} AND attempts = {p2} AND reserved_at IS NOT NULL",
+            table = self.driver.table,
+            p1 = self.driver.p(1),
+            p2 = self.driver.p(2),
+        );
+        let delete_params = [i64_param(self.id)?, i64_param(i64::from(self.attempts))?];
+        let affected = match tx
+            .execute_async(&delete_sql, QueryOptions::new().bind_all(&delete_params))
+            .await
+        {
+            Ok(n) => n,
+            Err(err) => {
+                tx.rollback_async().await.ok();
+                return Err(laravel::Error::msg(format!(
+                    "queue fail delete failed: {err}"
+                )));
+            }
+        };
+
+        if affected == 0 {
+            tx.rollback_async().await.ok();
+            return Ok(Failed::Lost);
+        }
+
+        if let Err(err) = failed_store.replace_in_tx(&mut *tx, &record).await {
+            tx.rollback_async().await.ok();
+            return Err(err);
+        }
+
+        tx.commit_async()
+            .await
+            .map_err(|err| laravel::Error::msg(format!("queue fail commit failed: {err}")))?;
+        Ok(Failed::Kept)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use laravel::queue::{Reservation, ReservedJob as _};
+    use neotales_dbapi::{
+        Capabilities, DbError, DbFuture, Dialect, ErrorKind, Pool, QueryOptions, Row, Session,
+        Value,
+    };
+
+    use super::{DbapiQueueDriver, DbapiReservedJob};
+
+    #[derive(Clone, Copy)]
+    enum RenewConfirmMode {
+        MatchSameSecond,
+        Released,
+        Stolen,
+    }
+
+    struct MockMysqlRenewPool {
+        mode: Mutex<RenewConfirmMode>,
+        last_reserved_at: Mutex<Option<i64>>,
+    }
+
+    impl Pool for MockMysqlRenewPool {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::new()
+        }
+
+        fn dialect(&self) -> Option<Dialect> {
+            Some(Dialect::MySql)
+        }
+
+        fn acquire_async(&self) -> DbFuture<'_, Box<dyn Session>> {
+            Box::pin(async { Err(DbError::new(ErrorKind::Unsupported)) })
+        }
+
+        fn execute_async<'a>(&'a self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
+            Box::pin(async move {
+                if sql.starts_with("UPDATE ")
+                    && let Some(Value::I64(ts)) = options
+                        .parameters
+                        .first()
+                        .map(neotales_dbapi::Parameter::value)
+                {
+                    *self.last_reserved_at.lock().expect("lock") = Some(*ts);
+                }
+                Ok(0)
+            })
+        }
+
+        fn fetch_all_async<'a>(
+            &'a self,
+            _sql: &'a str,
+            _options: QueryOptions,
+        ) -> DbFuture<'a, Vec<Row>> {
+            Box::pin(async move {
+                let ts = self
+                    .last_reserved_at
+                    .lock()
+                    .expect("lock")
+                    .expect("update captured before confirm select");
+                let mode = *self.mode.lock().expect("mode");
+                let row_val = match mode {
+                    RenewConfirmMode::MatchSameSecond => Value::I64(ts),
+                    RenewConfirmMode::Released => Value::Null(neotales_dbapi::DbType::I64),
+                    RenewConfirmMode::Stolen => Value::I64(ts - 10),
+                };
+                let row = Row::new(vec![("reserved_at".to_owned(), row_val)])?;
+                Ok(vec![row])
+            })
+        }
+    }
+
+    #[test]
+    fn bulk_chunk_rows_respects_dialect_parameter_limits() {
+        assert_eq!(
+            DbapiQueueDriver::bulk_chunk_rows_for_dialect(Dialect::Mssql),
+            300
+        );
+        assert_eq!(
+            DbapiQueueDriver::bulk_chunk_rows_for_dialect(Dialect::D1),
+            16
+        );
+        assert_eq!(
+            DbapiQueueDriver::bulk_chunk_rows_for_dialect(Dialect::Sqlite),
+            500
+        );
+        assert_eq!(
+            DbapiQueueDriver::bulk_chunk_rows_for_dialect(Dialect::Postgres),
+            500
+        );
+        assert_eq!(
+            DbapiQueueDriver::bulk_chunk_rows_for_dialect(Dialect::MySql),
+            500
+        );
+        assert_eq!(
+            DbapiQueueDriver::bulk_chunk_rows_for_dialect(Dialect::MariaDb),
+            500
+        );
+        assert_eq!(
+            DbapiQueueDriver::bulk_chunk_rows_for_dialect(Dialect::LibSql),
+            500
+        );
+        assert_eq!(
+            DbapiQueueDriver::bulk_chunk_rows_for_dialect(Dialect::ClickHouse),
+            500
+        );
+    }
+
+    #[tokio::test]
+    async fn mysql_renew_confirms_same_second_noop_and_returns_lost_otherwise() {
+        let pool = Arc::new(MockMysqlRenewPool {
+            mode: Mutex::new(RenewConfirmMode::MatchSameSecond),
+            last_reserved_at: Mutex::new(None),
+        });
+        let driver = DbapiQueueDriver::new(pool.clone(), "mysql", "jobs").expect("mysql driver");
+        let reserved = DbapiReservedJob {
+            driver,
+            id: 7,
+            queue: "default".to_owned(),
+            payload: "{}".to_owned(),
+            attempts: 1,
+        };
+
+        assert_eq!(
+            reserved.renew().await.expect("confirm same-second"),
+            Reservation::Held
+        );
+
+        *pool.mode.lock().expect("mode") = RenewConfirmMode::Released;
+        assert_eq!(
+            reserved.renew().await.expect("released job lost"),
+            Reservation::Lost
+        );
+
+        *pool.mode.lock().expect("mode") = RenewConfirmMode::Stolen;
+        assert_eq!(
+            reserved.renew().await.expect("stale reserved_at lost"),
+            Reservation::Lost
+        );
     }
 }

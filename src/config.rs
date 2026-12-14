@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(any(feature = "sqlite", feature = "mysql", feature = "mssql"))]
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(any(
@@ -12,17 +13,10 @@ use std::sync::Arc;
     feature = "libsql"
 ))]
 use std::sync::Mutex;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 use std::time::Duration;
 
-#[cfg(any(
-    feature = "postgres",
-    feature = "mysql",
-    feature = "mssql",
-    feature = "libsql",
-    feature = "d1"
-))]
-use neotales_dbapi::{DbError, ErrorKind};
-use neotales_dbapi::{Pool, SqlitePool};
+use neotales_dbapi::{DbError, ErrorKind, Pool, SqlitePool};
 
 use crate::migrations::{
     DEFAULT_MIGRATION_LEDGER, MigrationModule, MigrationRegistry, MigrationRegistryError,
@@ -191,14 +185,35 @@ impl DbapiConnectionConfig {
         if !(trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://")) {
             return Err(DbError::new(ErrorKind::InvalidArgument));
         }
-        let parsed_url =
+        let mut parsed_url =
             url::Url::parse(trimmed).map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
-        let use_loopback_plaintext = parsed_url.query_pairs().any(|(k, v)| {
-            k.eq_ignore_ascii_case("sslmode")
-                && (v.eq_ignore_ascii_case("disable")
-                    || v.eq_ignore_ascii_case("plaintext_loopback"))
-        });
-        let config: PgConfig = trimmed
+        let mut use_loopback_plaintext = false;
+        let mut saw_alias = false;
+        let mut rewritten_pairs: Vec<(String, String)> = Vec::new();
+        for (k, v) in parsed_url.query_pairs() {
+            if k.eq_ignore_ascii_case("sslmode") {
+                if v.eq_ignore_ascii_case("plaintext_loopback")
+                    || v.eq_ignore_ascii_case("plaintext-loopback")
+                {
+                    use_loopback_plaintext = true;
+                    saw_alias = true;
+                    rewritten_pairs.push((k.into_owned(), "disable".to_owned()));
+                } else {
+                    use_loopback_plaintext = v.eq_ignore_ascii_case("disable");
+                    rewritten_pairs.push((k.into_owned(), v.into_owned()));
+                }
+            } else {
+                rewritten_pairs.push((k.into_owned(), v.into_owned()));
+            }
+        }
+        if saw_alias {
+            parsed_url
+                .query_pairs_mut()
+                .clear()
+                .extend_pairs(rewritten_pairs);
+        }
+        let config: PgConfig = parsed_url
+            .as_str()
             .parse()
             .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
         let profile = PgProfile::normal(Duration::from_secs(30), Duration::from_secs(5))
@@ -328,14 +343,20 @@ impl DbapiConnectionConfig {
         let parsed = parse_sql_url(url, &["mssql", "sqlserver"], 1433)?;
         let mut tls_mode = None::<String>;
         let mut ca_file = None::<PathBuf>;
-        let mut trust_cert = false;
+        let mut trust_cert = None::<bool>;
         let mut max_conns = None::<u32>;
         for (key, value) in &parsed.params {
             match key.as_str() {
                 "tls" | "encrypt" => tls_mode = Some(value.to_ascii_lowercase()),
                 "ca" => ca_file = Some(PathBuf::from(value)),
                 "trust_server_certificate" | "trustservercertificate" => {
-                    trust_cert = value.eq_ignore_ascii_case("true") || value == "1";
+                    if value.eq_ignore_ascii_case("true") || value == "1" {
+                        trust_cert = Some(true);
+                    } else if value.eq_ignore_ascii_case("false") || value == "0" {
+                        trust_cert = Some(false);
+                    } else {
+                        return Err(DbError::new(ErrorKind::InvalidArgument));
+                    }
                 }
                 "max_connections" => {
                     let count: u32 = value
@@ -349,22 +370,48 @@ impl DbapiConnectionConfig {
                 _ => {}
             }
         }
+        let trust_enabled = trust_cert == Some(true);
         let tls = if let Some(path) = ca_file {
+            if trust_enabled
+                || !matches!(
+                    tls_mode.as_deref(),
+                    None | Some("verify_identity" | "verify-identity" | "required" | "true")
+                )
+            {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            }
             neotales_dbapi_mssql::MssqlTls::PinnedCertificate(path)
         } else {
             match tls_mode.as_deref() {
-                None | Some("verify_identity" | "verify-identity" | "required" | "true") => {
-                    if trust_cert {
+                None | Some("required" | "true") => {
+                    if trust_enabled {
                         neotales_dbapi_mssql::MssqlTls::Insecure
                     } else {
                         neotales_dbapi_mssql::MssqlTls::VerifyIdentity
                     }
                 }
-                Some("insecure") => neotales_dbapi_mssql::MssqlTls::Insecure,
+                Some("verify_identity" | "verify-identity") => {
+                    if trust_enabled {
+                        return Err(DbError::new(ErrorKind::InvalidArgument));
+                    }
+                    neotales_dbapi_mssql::MssqlTls::VerifyIdentity
+                }
+                Some("insecure") => {
+                    if trust_cert == Some(false) {
+                        return Err(DbError::new(ErrorKind::InvalidArgument));
+                    }
+                    neotales_dbapi_mssql::MssqlTls::Insecure
+                }
                 Some("plaintext_loopback" | "plaintext-loopback") => {
+                    if trust_enabled {
+                        return Err(DbError::new(ErrorKind::InvalidArgument));
+                    }
                     neotales_dbapi_mssql::MssqlTls::PlaintextLoopbackOnly
                 }
                 Some("plaintext" | "false" | "disabled" | "disable") => {
+                    if trust_enabled {
+                        return Err(DbError::new(ErrorKind::InvalidArgument));
+                    }
                     neotales_dbapi_mssql::MssqlTls::Plaintext
                 }
                 Some(_) => return Err(DbError::new(ErrorKind::InvalidArgument)),
@@ -672,11 +719,47 @@ impl DbapiConfig {
     /// `DB_MAX_CONNECTIONS`, `DB_BUSY_TIMEOUT_MS`, `SESSION_TABLE`, `DB_CACHE_TABLE`,
     /// `DB_QUEUE_TABLE`, `DB_QUEUE_FAILED_TABLE`).
     ///
-    /// Defaults to a `sqlite` connection pointing at `database/database.sqlite`, or `:memory:`
-    /// when `DB_DATABASE=:memory:`.
+    /// Returns an error if the selected backend feature is not enabled or if any URL, host, port,
+    /// or TLS configuration parameter is invalid.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] (`ErrorKind::Unsupported` for disabled/unknown `DB_CONNECTION` or
+    /// `ErrorKind::InvalidArgument` for malformed connection/URL/TLS inputs).
+    pub fn try_from_env(env: &laravel::config::Env) -> Result<Self, DbError> {
+        let mut cfg = Self::empty_with_env_tables(env);
+        let conn_name = cfg.default_connection.clone();
+        let conn = try_connection_from_env(&conn_name, env)?;
+        cfg.connections.insert(conn_name, conn);
+        Ok(cfg)
+    }
+
+    /// Builds a configuration from Laravel's environment, leaving `connections` empty (so
+    /// [`crate::DbapiManager::connect`] fails closed) if the selected backend is disabled or URL/TLS
+    /// parsing fails.
+    ///
+    /// Prefer [`Self::try_from_env`] when you need to inspect URL or TLS parse errors directly.
     #[must_use]
     pub fn from_env(env: &laravel::config::Env) -> Self {
-        let mut cfg = Self::default();
+        Self::try_from_env(env).unwrap_or_else(|_| Self::empty_with_env_tables(env))
+    }
+
+    fn empty_with_env_tables(env: &laravel::config::Env) -> Self {
+        let mut cfg = Self {
+            default_connection: env
+                .get::<String>("DB_CONNECTION")
+                .unwrap_or_else(|| "sqlite".to_owned()),
+            connections: BTreeMap::new(),
+            replace_session_driver: true,
+            replace_cache_driver: true,
+            replace_queue_driver: true,
+            session_table: "sessions".to_owned(),
+            cache_table: "cache".to_owned(),
+            queue_table: "jobs".to_owned(),
+            failed_jobs_table: "failed_jobs".to_owned(),
+            migration_ledger: DEFAULT_MIGRATION_LEDGER.to_owned(),
+            auto_migrate: true,
+            extra_migration_modules: Vec::new(),
+        };
         if let Some(table) = env.get::<String>("SESSION_TABLE") {
             cfg.session_table = table;
         }
@@ -689,16 +772,6 @@ impl DbapiConfig {
         if let Some(table) = env.get::<String>("DB_QUEUE_FAILED_TABLE") {
             cfg.failed_jobs_table = table;
         }
-
-        let conn_name = env
-            .get::<String>("DB_CONNECTION")
-            .unwrap_or_else(|| "sqlite".to_owned());
-        cfg.default_connection.clone_from(&conn_name);
-
-        if let Some(conn) = connection_from_env(&conn_name, env) {
-            cfg.connections.insert(conn_name, conn);
-        }
-
         cfg
     }
 
@@ -823,61 +896,95 @@ impl DbapiConfig {
     }
 }
 
-fn connection_from_env(
+#[cfg(feature = "sqlite")]
+fn try_sqlite_connection_from_env(
+    env: &laravel::config::Env,
+) -> Result<DbapiConnectionConfig, DbError> {
+    let db = env
+        .get::<String>("DB_DATABASE")
+        .unwrap_or_else(|| "database/database.sqlite".to_owned());
+    let busy_ms = match env.get::<String>("DB_BUSY_TIMEOUT_MS") {
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?,
+        None => 5_000,
+    };
+    if db == ":memory:" {
+        Ok(DbapiConnectionConfig::SqliteMemory {
+            busy_timeout: Duration::from_millis(busy_ms),
+        })
+    } else {
+        let max_connections = match env.get::<String>("DB_MAX_CONNECTIONS") {
+            Some(raw) => {
+                let count = raw
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+                if count == 0 {
+                    return Err(DbError::new(ErrorKind::InvalidArgument));
+                }
+                count
+            }
+            None => 5,
+        };
+        Ok(DbapiConnectionConfig::Sqlite {
+            path: PathBuf::from(db),
+            max_connections,
+            busy_timeout: Duration::from_millis(busy_ms),
+        })
+    }
+}
+
+fn try_connection_from_env(
     conn_name: &str,
     env: &laravel::config::Env,
-) -> Option<DbapiConnectionConfig> {
+) -> Result<DbapiConnectionConfig, DbError> {
     let _ = env;
     match conn_name {
         #[cfg(feature = "sqlite")]
-        "sqlite" => {
-            let db = env
-                .get::<String>("DB_DATABASE")
-                .unwrap_or_else(|| "database/database.sqlite".to_owned());
-            let busy_ms = env.get::<u64>("DB_BUSY_TIMEOUT_MS").unwrap_or(5_000);
-            if db == ":memory:" {
-                Some(DbapiConnectionConfig::SqliteMemory {
-                    busy_timeout: Duration::from_millis(busy_ms),
-                })
-            } else {
-                let max_connections = env.get::<u32>("DB_MAX_CONNECTIONS").unwrap_or(5);
-                Some(DbapiConnectionConfig::Sqlite {
-                    path: PathBuf::from(db),
-                    max_connections,
-                    busy_timeout: Duration::from_millis(busy_ms),
-                })
-            }
-        }
+        "sqlite" => try_sqlite_connection_from_env(env),
         #[cfg(feature = "postgres")]
         "postgres" | "postgresql" | "pgsql" => {
-            let url = env
+            let url = match env
                 .get::<String>("DB_URL")
                 .or_else(|| env.get::<String>("DATABASE_URL"))
-                .unwrap_or_else(|| env_connection_url("postgres", 5432, env));
-            DbapiConnectionConfig::postgres_url(&url).ok()
+            {
+                Some(explicit) => explicit,
+                None => env_connection_url("postgres", 5432, env)?,
+            };
+            DbapiConnectionConfig::postgres_url(&url)
         }
         #[cfg(feature = "mysql")]
         "mysql" => {
-            let url = env
+            let url = match env
                 .get::<String>("DB_URL")
                 .or_else(|| env.get::<String>("DATABASE_URL"))
-                .unwrap_or_else(|| env_connection_url("mysql", 3306, env));
-            DbapiConnectionConfig::mysql_url(&url).ok()
+            {
+                Some(explicit) => explicit,
+                None => env_connection_url("mysql", 3306, env)?,
+            };
+            DbapiConnectionConfig::mysql_url(&url)
         }
         #[cfg(feature = "mssql")]
         "mssql" | "sqlserver" => {
-            let url = env
+            let url = match env
                 .get::<String>("DB_URL")
                 .or_else(|| env.get::<String>("DATABASE_URL"))
-                .unwrap_or_else(|| env_connection_url("mssql", 1433, env));
-            DbapiConnectionConfig::mssql_url(&url).ok()
+            {
+                Some(explicit) => explicit,
+                None => env_connection_url("mssql", 1433, env)?,
+            };
+            DbapiConnectionConfig::mssql_url(&url)
         }
         #[cfg(feature = "libsql")]
         "libsql" | "turso" => {
             let url = env
                 .get::<String>("DB_URL")
-                .or_else(|| env.get::<String>("DATABASE_URL"))?;
-            let mut parsed = url::Url::parse(url.trim()).ok()?;
+                .or_else(|| env.get::<String>("DATABASE_URL"))
+                .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
+            let mut parsed = url::Url::parse(url.trim())
+                .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
             if !parsed.query_pairs().any(|(k, _)| {
                 k.eq_ignore_ascii_case("auth_token") || k.eq_ignore_ascii_case("token")
             }) && let Some(token) = env.get::<String>("DB_AUTH_TOKEN")
@@ -885,7 +992,7 @@ fn connection_from_env(
             {
                 parsed.query_pairs_mut().append_pair("auth_token", &token);
             }
-            DbapiConnectionConfig::libsql_url(parsed.as_str()).ok()
+            DbapiConnectionConfig::libsql_url(parsed.as_str())
         }
         #[cfg(feature = "d1")]
         "d1" => {
@@ -893,23 +1000,35 @@ fn connection_from_env(
                 .get::<String>("DB_D1_BINDING")
                 .or_else(|| env.get::<String>("DB_DATABASE"))
                 .or_else(|| env.get::<String>("DB_URL"))
-                .or_else(|| env.get::<String>("DATABASE_URL"))?;
+                .or_else(|| env.get::<String>("DATABASE_URL"))
+                .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
             if raw.trim_start().starts_with("d1://") {
-                DbapiConnectionConfig::d1_url(&raw).ok()
+                DbapiConnectionConfig::d1_url(&raw)
             } else {
-                DbapiConnectionConfig::d1_binding(raw.trim()).ok()
+                DbapiConnectionConfig::d1_binding(raw.trim())
             }
         }
-        _ => None,
+        _ => Err(DbError::new(ErrorKind::Unsupported)),
     }
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "mssql"))]
-fn env_connection_url(scheme: &str, default_port: u16, env: &laravel::config::Env) -> String {
+fn env_connection_url(
+    scheme: &str,
+    default_port: u16,
+    env: &laravel::config::Env,
+) -> Result<String, DbError> {
     let host = env
         .get::<String>("DB_HOST")
         .unwrap_or_else(|| "127.0.0.1".to_owned());
-    let port = env.get::<u16>("DB_PORT").unwrap_or(default_port);
+    let host_trimmed = host.trim();
+    let port = match env.get::<String>("DB_PORT") {
+        Some(raw) => raw
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?,
+        None => default_port,
+    };
     let database = env
         .get::<String>("DB_DATABASE")
         .unwrap_or_else(|| "vaelspire".to_owned());
@@ -917,11 +1036,34 @@ fn env_connection_url(scheme: &str, default_port: u16, env: &laravel::config::En
         .get::<String>("DB_USERNAME")
         .unwrap_or_else(|| "vaelspire".to_owned());
     let pass = env.get::<String>("DB_PASSWORD").unwrap_or_default();
-    if pass.is_empty() {
-        format!("{scheme}://{user}@{host}:{port}/{database}")
-    } else {
-        format!("{scheme}://{user}:{pass}@{host}:{port}/{database}")
+
+    if port == 0 || host_trimmed.is_empty() || database.is_empty() || user.is_empty() {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
     }
+
+    let mut url = url::Url::parse(&format!("{scheme}://127.0.0.1"))
+        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+    let encoded_user = user.replace('%', "%25");
+    url.set_username(&encoded_user)
+        .map_err(|()| DbError::new(ErrorKind::InvalidArgument))?;
+    if !pass.is_empty() {
+        let encoded_pass = pass.replace('%', "%25");
+        url.set_password(Some(&encoded_pass))
+            .map_err(|()| DbError::new(ErrorKind::InvalidArgument))?;
+    }
+    if host_trimmed.contains(':') && !host_trimmed.starts_with('[') {
+        url.set_host(Some(&format!("[{host_trimmed}]")))
+            .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+    } else {
+        url.set_host(Some(host_trimmed))
+            .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+    }
+    url.set_port(Some(port))
+        .map_err(|()| DbError::new(ErrorKind::InvalidArgument))?;
+    url.path_segments_mut()
+        .map_err(|()| DbError::new(ErrorKind::InvalidArgument))?
+        .push(&database);
+    Ok(url.into())
 }
 
 #[cfg(any(feature = "mysql", feature = "mssql"))]
@@ -1088,5 +1230,138 @@ mod url_tests {
         assert!(DbapiConfig::d1_url("d1://").is_err());
         assert!(DbapiConfig::d1_url("d1://VAELSPIRE_DB/path").is_err());
         assert!(DbapiConfig::d1_url("sqlite://VAELSPIRE_DB").is_err());
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_url_accepts_plaintext_loopback_alias_only_on_loopback_and_try_from_env_surfaces_errors()
+     {
+        use super::{DbapiConfig, DbapiConnectionConfig};
+        use neotales_dbapi::ErrorKind;
+
+        assert!(
+            DbapiConnectionConfig::postgres_url(
+                "postgres://vael:secret@127.0.0.1:5432/app?sslmode=plaintext_loopback"
+            )
+            .is_ok()
+        );
+        let remote_err = DbapiConnectionConfig::postgres_url(
+            "postgres://vael:secret@db.internal:5432/app?sslmode=plaintext_loopback",
+        )
+        .expect_err("plaintext_loopback alias must fail on non-loopback host");
+        assert_eq!(remote_err.kind(), ErrorKind::InvalidArgument);
+
+        let env: laravel::config::Env = [
+            ("DB_CONNECTION", "postgres"),
+            ("DB_HOST", "db.internal"),
+            ("DB_PORT", "5433"),
+            ("DB_DATABASE", "app?dev#1"),
+            ("DB_USERNAME", "ops@team:1"),
+            ("DB_PASSWORD", "p@ss#word?% 1/2"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let cfg =
+            DbapiConfig::try_from_env(&env).expect("reserved chars round-trip via Url setters");
+        match cfg.connections.get("postgres") {
+            Some(DbapiConnectionConfig::PostgresConfig { config, .. }) => {
+                let guard = config.lock().expect("pg config lock");
+                let pg = guard.as_ref().expect("pg config present");
+                assert_eq!(pg.get_user(), Some("ops@team:1"));
+                assert_eq!(pg.get_password(), Some(b"p@ss#word?% 1/2".as_slice()));
+                assert_eq!(pg.get_dbname(), Some("app?dev#1"));
+            }
+            other => panic!("expected PostgresConfig, got {other:?}"),
+        }
+
+        let bad_env: laravel::config::Env = [
+            ("DB_CONNECTION", "postgres"),
+            (
+                "DB_URL",
+                "postgres://user:pw@db.internal/app?sslmode=disable",
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert!(DbapiConfig::try_from_env(&bad_env).is_err());
+        let fallback = DbapiConfig::from_env(&bad_env);
+        assert_eq!(fallback.default_connection, "postgres");
+        assert!(fallback.connections.is_empty());
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_env_connection_url_preserves_reserved_characters() {
+        use super::DbapiConfig;
+        let env: laravel::config::Env = [
+            ("DB_CONNECTION", "mysql"),
+            ("DB_HOST", "db.internal"),
+            ("DB_PORT", "3307"),
+            ("DB_DATABASE", "app?dev#1"),
+            ("DB_USERNAME", "ops@team:1"),
+            ("DB_PASSWORD", "p@ss#word?% 1/2"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let cfg = DbapiConfig::try_from_env(&env).expect("mysql reserved chars round-trip");
+        assert!(cfg.connections.contains_key("mysql"));
+    }
+
+    #[cfg(feature = "mssql")]
+    #[test]
+    fn mssql_url_rejects_conflicting_tls_flags_and_preserves_reserved_env_chars() {
+        use super::{DbapiConfig, DbapiConnectionConfig};
+        use neotales_dbapi::ErrorKind;
+
+        for bad in [
+            "mssql://sa:pw@sql.internal/db?ca=/etc/ssl/ca.pem&tls=plaintext",
+            "mssql://sa:pw@sql.internal/db?ca=/etc/ssl/ca.pem&tls=insecure",
+            "mssql://sa:pw@sql.internal/db?tls=verify_identity&trustServerCertificate=true",
+            "mssql://sa:pw@sql.internal/db?tls=plaintext_loopback&trustServerCertificate=true",
+            "mssql://sa:pw@sql.internal/db?tls=insecure&trustServerCertificate=false",
+        ] {
+            let err = DbapiConnectionConfig::mssql_url(bad)
+                .expect_err(&format!("conflicting mssql TLS URL must fail: {bad}"));
+            assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+        }
+        assert!(
+            DbapiConnectionConfig::mssql_url(
+                "mssql://sa:pw@sql.internal/db?ca=/etc/ssl/ca.pem&tls=verify_identity"
+            )
+            .is_ok()
+        );
+
+        let env: laravel::config::Env = [
+            ("DB_CONNECTION", "mssql"),
+            ("DB_HOST", "sql.internal"),
+            ("DB_PORT", "14330"),
+            ("DB_DATABASE", "app?dev#1"),
+            ("DB_USERNAME", "ops@team:1"),
+            ("DB_PASSWORD", "p@ss#word?% 1/2"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let cfg = DbapiConfig::try_from_env(&env).expect("mssql reserved chars round-trip");
+        assert!(cfg.connections.contains_key("mssql"));
+    }
+
+    #[test]
+    fn try_from_env_rejects_unknown_connection() {
+        use super::DbapiConfig;
+        use neotales_dbapi::ErrorKind;
+
+        let env: laravel::config::Env = [("DB_CONNECTION", "oracle")]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        let err = DbapiConfig::try_from_env(&env).expect_err("unknown connection rejected");
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        let fallback = DbapiConfig::from_env(&env);
+        assert_eq!(fallback.default_connection, "oracle");
+        assert!(fallback.connections.is_empty());
     }
 }

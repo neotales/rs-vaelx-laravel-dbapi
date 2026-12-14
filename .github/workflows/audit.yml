@@ -79,4 +79,4 @@ jobs:
       # each ignored advisory live in `deny.toml`; keep this `--ignore` list
       # synchronized with `deny.toml` and drop entries once resolved.
       - name: Check the lockfile against the advisory database
-        run: cargo audit --deny yanked --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0543
+        run: cargo audit --deny yanked --ignore RUSTSEC-2026-0543

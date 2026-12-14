@@ -8,12 +8,15 @@
 //! # Quick start
 //!
 //! ```no_run
+//! # #[cfg(feature = "sqlite")]
+//! # {
 //! use laravel::Application;
 //! use vaelx_laravel_dbapi::{DbapiConfig, DbapiExt};
 //!
 //! let app = Application::configure()
 //!     .with_dbapi(DbapiConfig::sqlite("storage/app.sqlite"))
 //!     .create();
+//! # }
 //! ```
 
 mod cache;
@@ -41,6 +44,7 @@ pub use model::{
     Paginator, SoftDeleteScope, Table, ToRow, TxModelQuery, load_belongs_to, load_has_many, sql,
     supports_returning, transaction_with_after_commit,
 };
+pub use neotales_dbapi;
 pub use provider::{DbapiExt, DbapiServiceProvider};
 pub use queue::{DbapiFailedJobs, DbapiQueueDriver, DbapiReservedJob, FailedJobRecord};
 pub use session::DbapiSessionStore;

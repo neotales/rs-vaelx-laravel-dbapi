@@ -2397,9 +2397,9 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "neotales-dbapi"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83ec3127d00b49a1d9400c6dc450e6becf18ebaf851613f7d37c5c002f7386eb"
+checksum = "52c5d919b8ef56d3599680db0e2cb668d8bdff41ea88ed28f1bf255a460d63f9"
 dependencies = [
  "futures-core",
  "neotales-dbapi-macros",
@@ -2411,9 +2411,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-d1"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2918c2140a442c3f6e4330c00419ded39f6e1c38e4c95f62b63261718dd03c1d"
+checksum = "1fef8d3b40e37290c325b85f9bb557f4b513f91cc9acc7aa50d1c0474293cb6c"
 dependencies = [
  "futures-core",
  "neotales-dbapi",
@@ -2422,9 +2422,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-libsql"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39d28ebd461754abc0e41915387e9bfa420a4f0945ae91f809449002c4c7ffab"
+checksum = "462c21c74db55239d94a72ecd780b62e1508b7355d3b760aa9bbfff96123ed21"
 dependencies = [
  "neotales-dbapi",
  "neotales-libsql",
@@ -2436,9 +2436,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-macros"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae8bdfa9d56742d55f6ebe9b71d9f92de23986c7c5dee2e7925245fda1f9e723"
+checksum = "124229b6fe073ca6c2733451c2d3909985e76fc8a8b6482b4f2395c4abcde966"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2447,9 +2447,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-mariadb"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e058aedfe59d909ac996048ba814753e77dcdd3ee07869992e06c5dc9b407f47"
+checksum = "0129597bc82fdc625c3c377cf5141a8c77a4875ceb0ae9fb4045a0e87b40f961"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mysql",
@@ -2457,12 +2457,13 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-mssql"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcdef63364f2a2613c298aeb6db3fbb78e1c28f7df642ac0deae691e56e5a61d"
+checksum = "7bc6c99c99b6c109684cca7f125b11071a8244c6b66e98f2a9dabb1843f54a46"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
+ "rustix",
  "rustls",
  "tiberius",
  "tokio",
@@ -2473,9 +2474,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-mysql"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e8ee4cb9961c48d175d0f02546e1dea59a41fe5c818d7d8941b8619106d0ca6"
+checksum = "4d1b9de0d7c455b081466cad1c35335d140bc4c5ba6a169a0d2f8e27fbbe8fb0"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-tls",
@@ -2486,9 +2487,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-postgres"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb8cd3e8d2b7934f03914e370fc7183e4a846a3735eb43aeef9436a215db0cf6"
+checksum = "1062f9d6b6579985e56bed94e30a7e2c225bfdbc68dd519e194e69590369748d"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
@@ -2499,9 +2500,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-sqlite"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c206e3682180e44159c538e644b110a9052e69901245c46d51d9f8cc0a4120e4"
+checksum = "8c8fe1797918dee7beba21a6a36aab2bdc56cf700740929177372092519692b2"
 dependencies = [
  "neotales-dbapi",
  "rusqlite",
@@ -2510,13 +2511,13 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-tls"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1a5639aae57bdabb8788de936f70849eb71a2b6686ec6949697f455fb5ffb74"
+checksum = "1af4ddde0d5e4caa564c454a206831f7c351e66afaf5dd62e12ba09a1cbe91b5"
 dependencies = [
  "neotales-dbapi",
+ "rustix",
  "rustls",
- "rustls-pemfile",
  "rustls-pki-types",
  "sha2",
  "tokio",
@@ -2526,9 +2527,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-libsql"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fccfefdaeaa6a4679a4336eb8adef7ed4f9cb11eb7121d1a58a8c15a64e9e870"
+checksum = "c97fd7d4d067cbee554f1c752350f7fec2b05cb69897ed1da81cee043223ce11"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2553,13 +2554,14 @@ dependencies = [
  "tower 0.4.13",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]
 name = "neotales-migration"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dea8dbee776384bdc4f7e54f9b93102991c7fe79177c67209a45374e2430873e"
+checksum = "aae228467de47df40a087aee1d57d58f8dfc2bddbe90d43cca36acfff030299b"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
@@ -2568,9 +2570,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-libsql"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d518a0d2497b836d0276d1e81518e7279df605019f734bade1d27c65abc8c47"
+checksum = "9fd281dd0a67daefc07734f75c2bc055d4c3854e6ad0dac366b03431d6b01579"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-libsql",
@@ -2580,9 +2582,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-mariadb"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4faa607f9b53818394101f9f1143666738000580646e24a1936293bdefd22111"
+checksum = "75515537cecf5a1222e42aca7a294f42beac1b4f48b7c12a4e892c54f678a093"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mariadb",
@@ -2593,9 +2595,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-mssql"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f3e1be8eeb748209edf0a9af898cd084edd90a83c170abc815fcaf35f3c70d2"
+checksum = "f6db0f89197eb738365dacd325cc352b0e1aa987c2f6ea867ba50aba3937a85e"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mssql",
@@ -2606,9 +2608,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-mysql"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f74a1a79a480e405a3cb0e33b50ff837356cbbc766c6d14292fbf305a790c02f"
+checksum = "edb1ce6c2594b1ca3a4e38d5b4bd4b35efdc9bc106f665ad2b2e2ea2b57c2010"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mysql",
@@ -2619,9 +2621,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-postgres"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21fa18da42ea27de1c7d098b948dcf63f7c192412ab3fada885af780d3e92e8e"
+checksum = "6f6df57fa9c5e8973b848b236dcec196bd1f86db9f654abd7434c962a534e929"
 dependencies = [
  "neotales-dbapi",
  "neotales-migration",
@@ -2632,9 +2634,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-sqlite"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a22b1d46c869bc8576b81ea6f3ca86b71c8a28ccd4f0ba4065b4bfa46457182"
+checksum = "998c3161bf87695b44bb985b2d405618ea0cb8c38f66edfcde900558e7ab48a0"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-sqlite",
@@ -2644,9 +2646,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-mysql-wire"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "947c964388748ec100ec33067b2942e43813ca39fd13fc6f2841033a8ca2f748"
+checksum = "1a04dfd2013763a4ece69864b7c47decf10392e9819c9784edc838b27d87741c"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -2659,24 +2661,24 @@ dependencies = [
 
 [[package]]
 name = "neotales-resilience"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10970181ef1cf83620cbe851ecdae8a35046a0b45ab3bac6aa75723bc4667425"
+checksum = "330d5b6145160e43485e2316b7bdcd3aa6f89c4427531f8bcea95c79f5c90f93"
 dependencies = [
  "neotales-retry",
 ]
 
 [[package]]
 name = "neotales-retry"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "620c549f75d1c9fe0494f69cc228db787cd255383cd30a71eecfbf989531c9db"
+checksum = "df16144f483b12768f1bb3aef32eaaa887dd0ca2df78ec6de9c79c586289df6d"
 
 [[package]]
 name = "neotales-tokio-postgres"
-version = "0.0.0-alpha.5"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79fdc99884be5a904db1c461685213ab839d216934d31cd8682fd6204717d6da"
+checksum = "e5c27450caff9232448de634f9be2ccdeb86f309a06e2c80f44dc0cc625b4bfb"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -2695,6 +2697,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "whoami",
+ "zeroize",
 ]
 
 [[package]]
@@ -3293,15 +3296,6 @@ dependencies = [
  "rustls-pki-types",
  "schannel",
  "security-framework",
-]
-
-[[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]
@@ -4238,7 +4232,7 @@ dependencies = [
 
 [[package]]
 name = "vaelx-laravel-dbapi"
-version = "0.0.0-alpha.3"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "laravel-rust",
