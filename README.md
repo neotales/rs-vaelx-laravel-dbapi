@@ -64,15 +64,18 @@ impl DbModel for Widget {
     }
 }
 
-# async fn demo(manager: &DbapiManager, widget: &NewWidget) -> Result<(), vaelx_laravel_dbapi::ModelError> {
-let pool = manager.default_pool().expect("default pool configured");
-let created = Widget::create_model_returning(&*pool, widget).await?;
-let _updated = Widget::query(&*pool)
-    .where_eq("id", created.id)
-    .increment("count", 1)
-    .await?;
-# Ok(())
-# }
+async fn demo(
+    manager: &DbapiManager,
+    widget: &NewWidget,
+) -> Result<(), vaelx_laravel_dbapi::ModelError> {
+    let pool = manager.default_pool().expect("default pool configured");
+    let created = Widget::create_model_returning(&*pool, widget).await?;
+    let _updated = Widget::query(&*pool)
+        .where_eq("id", created.id)
+        .increment("count", 1)
+        .await?;
+    Ok(())
+}
 ```
 
 **Run conditional migrations and atomic locks.** `MigrationRegistry` tracks modular `MigrationModule` schemas with dependency edges across SQLite, PostgreSQL, MySQL, MariaDB, SQL Server, and libSQL/Turso, while `DbapiCacheStore` runs cross-process conditional writes and distributed locks in `{table}_locks` so `Schedule::without_overlapping()` works without Redis or `sqlx`. See [the architecture overview](https://github.com/neotales/rs-vaelx-laravel-dbapi/blob/dev/docs/architecture.md) and [the providers and migrations guide](https://github.com/neotales/rs-vaelx-laravel-dbapi/blob/dev/docs/providers-and-migrations.md).
