@@ -12,7 +12,7 @@ By [x0craft](https://github.com/x0craft).
 
 ```sh
 cargo add vaelx-laravel-dbapi
-cargo add laravel-rust@0.2 --no-default-features
+cargo add laravel-rust@0.4 --no-default-features
 ```
 
 Enable backend features as needed: `sqlite` (default), `postgres`, `mysql`, `mariadb`, `mssql`, `libsql`, or `d1`.

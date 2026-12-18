@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Bump crate version `0.1.0` -> `0.2.0` (unreleased): the public API exposes `laravel-rust` framework types (`DbapiExt`/`ApplicationBuilder`, `ServiceProvider`, `laravel::Error`/`Result`, and the session, cache, and queue driver traits), so this unreleased `0.2.0` supports exactly one `laravel-rust` version.
+- Upgrade `laravel-rust` from `0.2.0` to caret `0.4.0` (`default-features = false`) and refresh `Cargo.lock` (`laravel-rust-*` `0.4.0`). Install with `cargo add laravel-rust@0.4 --no-default-features`.
+- Retire the `laravel-rust` 0.2 sqlx-sealed-`Backend` rationale in `docs/architecture.md` and `src/provider.rs`: 0.4.0 has no `laravel::db::Backend` sealed to `sqlx`. Integration still uses Laravel's public provider extension points without enabling Laravel's `database` driver features, and the `FailedJobs::Discard` startup shim now records that built-in `FailedJobs::Database` handling needs a Laravel database driver feature while `DbapiQueueDriver` persists failures via `DbapiFailedJobs`.
+- Provider and test code required no API changes against `laravel-rust` 0.4.0; the full backend-feature matrix (`sqlite`, `postgres`, `mysql`, `mariadb`, `mssql`, `libsql`, `d1`) was re-verified unchanged, with no `sqlx` added to the dependency tree.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added
@@ -37,4 +46,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Confirm MySQL/MariaDB same-second `refresh_lock` and queue `renew` updates accurately, clean both cache and lock tables during `prune`, scale queue `bulk` chunks by dialect parameter limits, require `reserved_at IS NOT NULL` on queue settlement, and sort `DbapiFailedJobs::page` by actual `"id"` column DESC.
 - Pre-validate enabled migration dialects before the first DDL write, use `Migrations::status(...).pending()` for drift detection, resolve effective provider table and connection names without shadow default tables, and honor explicit `FailedJobs::Discard` alongside `FailedJobs::Database` overrides.
 
+[Unreleased]: https://github.com/neotales/rs-vaelx-laravel-dbapi/compare/v0.1.0...dev
 [0.1.0]: https://github.com/neotales/rs-vaelx-laravel-dbapi/releases/tag/v0.1.0

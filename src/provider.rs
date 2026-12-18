@@ -254,9 +254,10 @@ impl ServiceProvider for DbapiServiceProvider {
         };
         if section.replace_queue_driver {
             config.set(OriginalFailedJobs(config.queue.failed.clone()));
-            // Laravel's built-in FailedJobs::Database requires `laravel-rust/database` (sqlx).
-            // Setting Discard avoids Worker startup failure while DbapiQueueDriver persists failures
-            // directly via `DbapiFailedJobs` (`Failed::Kept`) when the original policy is Database.
+            // Without a Laravel `database` driver feature, Laravel's built-in
+            // `FailedJobs::Database` handling fails at worker startup. Setting `Discard`
+            // avoids that failure while `DbapiQueueDriver` persists failures directly via
+            // `DbapiFailedJobs` (`Failed::Kept`) when the original policy is `Database`.
             config.queue.failed = FailedJobs::Discard;
         }
         config.set(section);
